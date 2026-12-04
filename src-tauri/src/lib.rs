@@ -11,20 +11,20 @@ use std::{
 };
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-const EVENT_MODE: &str = "blanknote://mode-changed";
-const EVENT_CLEAR: &str = "blanknote://clear-requested";
-const EVENT_NEW: &str = "blanknote://new-note-requested";
-const EVENT_FOCUS: &str = "blanknote://focus-requested";
-const EVENT_SAFE: &str = "blanknote://safe-mode";
-const EVENT_REVEAL: &str = "blanknote://reveal-start";
-const EVENT_REVEAL_END: &str = "blanknote://reveal-end";
-const EVENT_CLIP_CLEARED: &str = "blanknote://clipboard-cleared";
+const EVENT_MODE: &str = "yinjian://mode-changed";
+const EVENT_CLEAR: &str = "yinjian://clear-requested";
+const EVENT_NEW: &str = "yinjian://new-note-requested";
+const EVENT_FOCUS: &str = "yinjian://focus-requested";
+const EVENT_SAFE: &str = "yinjian://safe-mode";
+const EVENT_REVEAL: &str = "yinjian://reveal-start";
+const EVENT_REVEAL_END: &str = "yinjian://reveal-end";
+const EVENT_CLIP_CLEARED: &str = "yinjian://clipboard-cleared";
 
 /// 按住查看的安全上限：松开事件万一丢失（切窗口/被别的钩子吞掉），最多亮这么久
 const MAX_HOLD_SECONDS: u64 = 30;
@@ -37,6 +37,8 @@ const NOTES_BACKUP: &str = "notes.bak.json";
 /// v1 的单笔记文件，仅在 notes.json 不存在时读取一次做迁移
 const LEGACY_NOTE_FILE: &str = "note.json";
 const LEGACY_NOTE_BACKUP: &str = "note.bak.json";
+/// 改名前的 identifier，由近到远；新目录为空时依次回退读旧目录，避免升级丢数据
+const LEGACY_IDENTIFIERS: [&str; 2] = ["com.vhxubo.veilnote", "com.blanknote.app"];
 const NOTES_VERSION: u32 = 2;
 /// 后台落盘间隔：崩溃时最多丢失这个时间窗内的输入
 const NOTE_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
@@ -181,9 +183,22 @@ fn shortcut_file(app: &AppHandle) -> Result<PathBuf, String> {
 
 fn load_shortcuts(app: &AppHandle) -> Result<ShortcutSettings, String> {
     let path = shortcut_file(app)?;
-    match fs::read_to_string(path) {
+    match fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str(&raw).map_err(|error| error.to_string()),
-        Err(_) => Ok(ShortcutSettings::default()),
+        Err(_) => {
+            // 改名后首次启动：按由近到远回退读旧 identifier 的配置目录
+            if let Some(parent) = path.parent() {
+                for ident in LEGACY_IDENTIFIERS {
+                    let legacy = parent.join(ident).join("shortcuts.json");
+                    if let Ok(raw) = fs::read_to_string(legacy) {
+                        if let Ok(settings) = serde_json::from_str::<ShortcutSettings>(&raw) {
+                            return Ok(settings);
+                        }
+                    }
+                }
+            }
+            Ok(ShortcutSettings::default())
+        }
     }
 }
 
@@ -300,7 +315,22 @@ fn write_notes_file(app: &AppHandle, snapshot: &NotesSnapshot) -> Result<(), Str
 
 fn read_notes_file(app: &AppHandle) -> NotesSnapshot {
     match app.path().app_data_dir() {
-        Ok(dir) => read_notes_at(&dir),
+        Ok(dir) => {
+            let snapshot = read_notes_at(&dir);
+            if snapshot.notes.is_empty() {
+                // 改名后首次启动：新目录还没笔记，按由近到远回退读旧 identifier 的目录
+                if let Some(parent) = dir.parent() {
+                    for ident in LEGACY_IDENTIFIERS {
+                        let old = read_notes_at(&parent.join(ident));
+                        if !old.notes.is_empty() {
+                            log_debug(app, &format!("notes: 从旧标识目录 {ident} 迁移笔记"));
+                            return old;
+                        }
+                    }
+                }
+            }
+            snapshot
+        }
         Err(error) => {
             log_debug(app, &format!("notes: 无法定位数据目录 {error}"));
             NotesSnapshot::default()
@@ -848,7 +878,7 @@ pub fn run() {
             }
             // 快捷键被其他程序占用时不阻塞启动，托盘菜单仍可用
             if let Err(error) = bind_shortcuts(app.handle(), &settings) {
-                eprintln!("[blanknote] 全局快捷键注册失败: {error}");
+                eprintln!("[yinjian] 全局快捷键注册失败: {error}");
             }
             log_debug(
                 app.handle(),
@@ -927,7 +957,17 @@ pub fn run() {
             let _tray = TrayIconBuilder::new()
                 .icon(icon)
                 .menu(&menu)
-                .show_menu_on_left_click(true)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_window(tray.app_handle().clone());
+                    }
+                })
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show_hide" => toggle_window(app),
                     "peek" => start_reveal(app, false),
@@ -968,7 +1008,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building BlankNote");
+        .expect("error while building YinJian");
 
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
@@ -988,7 +1028,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("blanknote-{name}-{stamp}"));
+        let dir = std::env::temp_dir().join(format!("yinjian-{name}-{stamp}"));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }

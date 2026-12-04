@@ -63,17 +63,41 @@ const DEFAULT_PRIVACY: PrivacySettings = {
 }
 
 const KEY = {
-  mode: 'blanknote:mode',
+  mode: 'yinjian:mode',
   /** v1 单笔记正文，仅用于升级迁移 */
-  legacyText: 'blanknote:text',
+  legacyText: 'yinjian:text',
   /** v2 多笔记快照 */
-  notes: 'blanknote:notes',
-  template: 'blanknote:template',
-  offset: 'blanknote:offset',
-  theme: 'blanknote:theme',
-  shortcuts: 'blanknote:shortcuts',
-  privacy: 'blanknote:privacy',
+  notes: 'yinjian:notes',
+  template: 'yinjian:template',
+  offset: 'yinjian:offset',
+  theme: 'yinjian:theme',
+  shortcuts: 'yinjian:shortcuts',
+  privacy: 'yinjian:privacy',
 } as const
+
+/** 改名前的键，由近到远；只回退读取，不再写入 */
+const LEGACY_KEYS = [
+  {
+    mode: 'veilnote:mode',
+    legacyText: 'veilnote:text',
+    notes: 'veilnote:notes',
+    template: 'veilnote:template',
+    offset: 'veilnote:offset',
+    theme: 'veilnote:theme',
+    shortcuts: 'veilnote:shortcuts',
+    privacy: 'veilnote:privacy',
+  },
+  {
+    mode: 'blanknote:mode',
+    legacyText: 'blanknote:text',
+    notes: 'blanknote:notes',
+    template: 'blanknote:template',
+    offset: 'blanknote:offset',
+    theme: 'blanknote:theme',
+    shortcuts: 'blanknote:shortcuts',
+    privacy: 'blanknote:privacy',
+  },
+] as const
 
 function read<T>(key: string, fallback: T): T {
   try {
@@ -82,6 +106,15 @@ function read<T>(key: string, fallback: T): T {
   } catch {
     return fallback
   }
+}
+
+/** 先读新键，再依次回退旧键；升级后老数据不丢 */
+function readFallback<T>(name: keyof typeof KEY, fallback: T): T {
+  for (const key of [KEY[name], ...LEGACY_KEYS.map((group) => group[name])]) {
+    const value = read<T | null>(key, null)
+    if (value !== null) return value
+  }
+  return fallback
 }
 
 function write(key: string, value: unknown): void {
@@ -192,9 +225,9 @@ function normalizeNotes(
 
 // 单例状态：所有组件共享同一份笔记列表
 /** 升级前的全局模式，只用于给没有 mode 字段的旧数据兜底 */
-const legacyMode = normalizeMode(read<unknown>(KEY.mode, 'plain'))
-const storedSnapshot = read<NotesSnapshot | null>(KEY.notes, null)
-const legacyText = read<string>(KEY.legacyText, '')
+const legacyMode = normalizeMode(readFallback<unknown>('mode', 'plain'))
+const storedSnapshot = readFallback<NotesSnapshot | null>('notes', null)
+const legacyText = readFallback<string>('legacyText', '')
 const bootState = normalizeNotes(storedSnapshot, legacyText, legacyMode)
 
 const notes = ref<NoteEntry[]>(bootState.notes)
@@ -202,17 +235,17 @@ const activeId = ref<string>(bootState.activeId)
 /** 磁盘恢复完成前用户已经改过内容 → 以当前状态为准，不再被旧文件覆盖 */
 let mutated = false
 
-const mimicTemplate = ref<string>(read<string>(KEY.template, DEFAULT_MIMIC_TEMPLATE))
-const templateOffset = ref<number>(read<number>(KEY.offset, 0))
+const mimicTemplate = ref<string>(readFallback<string>('template', DEFAULT_MIMIC_TEMPLATE))
+const templateOffset = ref<number>(readFallback<number>('offset', 0))
 const theme = ref<'light' | 'dark'>(
-  read<'light' | 'dark'>(KEY.theme, 'light') === 'dark' ? 'dark' : 'light',
+  readFallback<'light' | 'dark'>('theme', 'light') === 'dark' ? 'dark' : 'light',
 )
 const shortcuts = ref<ShortcutSettings>({
   ...DEFAULT_SHORTCUTS,
-  ...read<Partial<ShortcutSettings>>(KEY.shortcuts, {}),
+  ...readFallback<Partial<ShortcutSettings>>('shortcuts', {}),
 })
 const privacy = ref<PrivacySettings>(
-  normalizePrivacy(read<Partial<PrivacySettings> | null>(KEY.privacy, null)),
+  normalizePrivacy(readFallback<Partial<PrivacySettings> | null>('privacy', null)),
 )
 /** 环境提示（自动隐蔽、剪贴板自清等），由 App.vue 转成底部 toast */
 const notice = ref('')

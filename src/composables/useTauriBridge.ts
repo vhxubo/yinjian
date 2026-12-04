@@ -3,14 +3,14 @@ import { listen } from '@tauri-apps/api/event'
 import { onMounted, onUnmounted } from 'vue'
 import { useNote, type ShortcutSettings } from './useNote'
 
-const EVENT_MODE = 'blanknote://mode-changed'
-const EVENT_CLEAR = 'blanknote://clear-requested'
-const EVENT_NEW = 'blanknote://new-note-requested'
-const EVENT_FOCUS = 'blanknote://focus-requested'
-const EVENT_SAFE = 'blanknote://safe-mode'
-const EVENT_REVEAL = 'blanknote://reveal-start'
-const EVENT_REVEAL_END = 'blanknote://reveal-end'
-const EVENT_CLIP_CLEARED = 'blanknote://clipboard-cleared'
+const EVENT_MODE = 'yinjian://mode-changed'
+const EVENT_CLEAR = 'yinjian://clear-requested'
+const EVENT_NEW = 'yinjian://new-note-requested'
+const EVENT_FOCUS = 'yinjian://focus-requested'
+const EVENT_SAFE = 'yinjian://safe-mode'
+const EVENT_REVEAL = 'yinjian://reveal-start'
+const EVENT_REVEAL_END = 'yinjian://reveal-end'
+const EVENT_CLIP_CLEARED = 'yinjian://clipboard-cleared'
 
 /** 监听托盘菜单 / 全局快捷键从 Rust 端发来的事件 */
 export function useTauriBridge(): void {

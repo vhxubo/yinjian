@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "BlankNote",
+  "productName": "隐笺",
   "version": "0.1.0",
-  "identifier": "com.blanknote.app",
+  "identifier": "com.vhxubo.yinjian",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:5173",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "BlankNote",
+        "title": "隐笺",
         "width": 400,
         "height": 300,
         "minWidth": 0,

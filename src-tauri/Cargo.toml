@@ -1,13 +1,13 @@
 [package]
-name = "blanknote"
+name = "yinjian"
 version = "0.1.0"
-description = "BlankNote - discreet desktop note with blind and mimic modes"
-authors = ["BlankNote"]
+description = "YinJian (隐笺) - discreet desktop note with blind and mimic modes"
+authors = ["YinJian"]
 edition = "2021"
 rust-version = "1.94"
 
 [lib]
-name = "blanknote_lib"
+name = "yinjian_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

@@ -49,7 +49,7 @@ function hideToTray(): void {
         data-tauri-drag-region
         class="hidden shrink-0 text-[13px] font-semibold tracking-tight text-slate-700 min-[400px]:inline dark:text-slate-200"
       >
-        BlankNote
+        隐笺
       </span>
       <template v-if="charCount > 0">
         <span

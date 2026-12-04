@@ -6,4 +6,10 @@ dist/
 
 # Rust / Tauri
 src-tauri/target/
+src-tauri/target-*/
 src-tauri/gen/
+
+# 本地工具数据
+.arts/
+.security/
+.workbuddy/
