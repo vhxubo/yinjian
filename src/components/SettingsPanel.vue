@@ -239,7 +239,7 @@ async function saveShortcuts(): Promise<void> {
         <section class="space-y-2">
           <h3 class="text-[11px] font-medium tracking-wide text-slate-400 dark:text-slate-500">存储</h3>
           <p class="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
-            输入后自动保存到本地文件，正常退出或异常关闭后，下次启动会自动恢复。
+            所有 tab 的笔记一起保存到同一个本地文件，正常退出或异常关闭后，下次启动会自动恢复。
           </p>
           <div
             class="break-all rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 font-mono text-[10px] leading-4 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"

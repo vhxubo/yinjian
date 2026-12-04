@@ -19,6 +19,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 const EVENT_MODE: &str = "blanknote://mode-changed";
 const EVENT_CLEAR: &str = "blanknote://clear-requested";
+const EVENT_NEW: &str = "blanknote://new-note-requested";
 const EVENT_FOCUS: &str = "blanknote://focus-requested";
 const EVENT_SAFE: &str = "blanknote://safe-mode";
 const EVENT_REVEAL: &str = "blanknote://reveal-start";
@@ -30,10 +31,13 @@ const MAX_HOLD_SECONDS: u64 = 30;
 /// 托盘菜单没有“按住”语义，固定展示这么久后自动隐藏
 const TIMED_REVEAL_SECONDS: u64 = 5;
 
-/// 笔记正文落盘文件名（配置目录下）；备份文件保存上一版，主文件损坏时兜底
-const NOTE_FILE: &str = "note.json";
-const NOTE_BACKUP: &str = "note.bak.json";
-const NOTE_VERSION: u32 = 1;
+/// 多笔记快照文件名（配置目录下）；备份文件保存上一版，主文件损坏时兜底
+const NOTES_FILE: &str = "notes.json";
+const NOTES_BACKUP: &str = "notes.bak.json";
+/// v1 的单笔记文件，仅在 notes.json 不存在时读取一次做迁移
+const LEGACY_NOTE_FILE: &str = "note.json";
+const LEGACY_NOTE_BACKUP: &str = "note.bak.json";
+const NOTES_VERSION: u32 = 2;
 /// 后台落盘间隔：崩溃时最多丢失这个时间窗内的输入
 const NOTE_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
 /// 退出流程开始后，后台落盘线程不再访问 AppState
@@ -74,20 +78,45 @@ impl NoteMode {
     }
 }
 
-/// 磁盘上的笔记快照；`default` 让缺字段的旧文件仍可读
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// 单个笔记；`default` 让缺字段的旧文件仍可读
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct NoteSnapshot {
-    version: u32,
+struct NoteEntry {
+    id: String,
+    /// 用户命名；空表示前端用「笔记 N」占位（不从正文推断，避免泄露内容）
+    title: String,
     text: String,
+    /// 这条笔记自己的展示模式（plain / blind / mimic），后端原样保存
+    mode: String,
+    created_at: u64,
     updated_at: u64,
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
+/// 磁盘上的多笔记快照（v2）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct NotesSnapshot {
+    version: u32,
+    notes: Vec<NoteEntry>,
+    active_id: String,
+}
+
+impl Default for NotesSnapshot {
+    fn default() -> Self {
+        Self {
+            version: NOTES_VERSION,
+            notes: Vec::new(),
+            active_id: String::new(),
+        }
+    }
+}
+
+/// v1 单笔记文件结构，只用于迁移
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LegacyNoteSnapshot {
+    text: String,
+    updated_at: u64,
 }
 
 /// `default` 让旧版 shortcuts.json 缺少字段时仍能加载
@@ -116,10 +145,10 @@ struct AppState {
     mode: Mutex<NoteMode>,
     has_text: Mutex<bool>,
     shortcuts: Mutex<ShortcutSettings>,
-    /// 前端推来的最新草稿（内存），由后台线程原子写入磁盘
-    note_text: Mutex<String>,
-    /// 草稿与磁盘不一致时置位，落盘成功后清除
-    note_dirty: AtomicBool,
+    /// 前端推来的最新快照（内存），由后台线程原子写入磁盘
+    notes: Mutex<NotesSnapshot>,
+    /// 快照与磁盘不一致时置位，落盘成功后清除
+    notes_dirty: AtomicBool,
     /// 是否正处在“查看原文”状态（按住期间 / 托盘定时查看期间）
     reveal_active: AtomicBool,
     /// 每次开始/结束查看都自增，过期的兜底线程不会再动窗口
@@ -167,25 +196,22 @@ fn save_shortcuts(app: &AppHandle, settings: &ShortcutSettings) -> Result<(), St
     fs::write(path, raw).map_err(|error| error.to_string())
 }
 
-fn note_file(app: &AppHandle) -> Result<PathBuf, String> {
+fn notes_file(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
-        .map(|dir| dir.join(NOTE_FILE))
+        .map(|dir| dir.join(NOTES_FILE))
         .map_err(|error| error.to_string())
 }
 
 /// 原子落盘：先写临时文件并刷到磁盘，再替换正式文件。
 /// 进程被强杀时磁盘上只会是「旧版」或「新版」完整文件，不会出现半截 JSON。
-fn write_note_at(dir: &Path, text: &str) -> Result<(), String> {
+fn write_notes_at(dir: &Path, snapshot: &NotesSnapshot) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|error| error.to_string())?;
 
-    let snapshot = NoteSnapshot {
-        version: NOTE_VERSION,
-        text: text.to_string(),
-        updated_at: now_ms(),
-    };
+    let mut snapshot = snapshot.clone();
+    snapshot.version = NOTES_VERSION;
     let raw = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?;
-    let tmp = dir.join(format!("{NOTE_FILE}.tmp"));
+    let tmp = dir.join(format!("{NOTES_FILE}.tmp"));
     {
         let mut file = fs::File::create(&tmp).map_err(|error| error.to_string())?;
         file.write_all(&raw).map_err(|error| error.to_string())?;
@@ -193,9 +219,9 @@ fn write_note_at(dir: &Path, text: &str) -> Result<(), String> {
     }
 
     // 覆盖前留一份上一版：主文件万一解析失败还能兜底恢复
-    let path = dir.join(NOTE_FILE);
+    let path = dir.join(NOTES_FILE);
     if path.exists() {
-        let _ = fs::copy(&path, dir.join(NOTE_BACKUP));
+        let _ = fs::copy(&path, dir.join(NOTES_BACKUP));
     }
 
     fs::rename(&tmp, &path).map_err(|error| {
@@ -204,57 +230,115 @@ fn write_note_at(dir: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-/// 读取顺序：正式文件 → 备份文件 → 空快照
-fn read_note_at(dir: &Path) -> NoteSnapshot {
-    for name in [NOTE_FILE, NOTE_BACKUP] {
+/// 修正外部手改留下的坏数据：重复/空 id 重新生成，activeId 指向不存在的笔记时回落到第一条
+fn normalize_snapshot(mut snapshot: NotesSnapshot) -> NotesSnapshot {
+    snapshot.version = NOTES_VERSION;
+    let mut seen = std::collections::HashSet::new();
+    for (index, note) in snapshot.notes.iter_mut().enumerate() {
+        let id = note.id.trim().to_string();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            note.id = format!("note-{}-{index}", note.updated_at);
+            seen.insert(note.id.clone());
+        } else {
+            note.id = id;
+        }
+    }
+    if !snapshot.notes.iter().any(|note| note.id == snapshot.active_id) {
+        snapshot.active_id = snapshot
+            .notes
+            .first()
+            .map(|note| note.id.clone())
+            .unwrap_or_default();
+    }
+    snapshot
+}
+
+/// 读取顺序：notes.json → notes.bak.json → 旧版 note.json → 空快照
+fn read_notes_at(dir: &Path) -> NotesSnapshot {
+    for name in [NOTES_FILE, NOTES_BACKUP] {
         let Ok(raw) = fs::read_to_string(dir.join(name)) else {
             continue;
         };
-        if let Ok(snapshot) = serde_json::from_str::<NoteSnapshot>(&raw) {
-            return snapshot;
+        if let Ok(snapshot) = serde_json::from_str::<NotesSnapshot>(&raw) {
+            return normalize_snapshot(snapshot);
         }
     }
-    NoteSnapshot::default()
+
+    // 首次升级：把 v1 单笔记正文装成一条笔记，前端会拿到并写回 notes.json
+    for name in [LEGACY_NOTE_FILE, LEGACY_NOTE_BACKUP] {
+        let Ok(raw) = fs::read_to_string(dir.join(name)) else {
+            continue;
+        };
+        if let Ok(legacy) = serde_json::from_str::<LegacyNoteSnapshot>(&raw) {
+            let id = "legacy".to_string();
+            return NotesSnapshot {
+                version: NOTES_VERSION,
+                notes: vec![NoteEntry {
+                    id: id.clone(),
+                    title: String::new(),
+                    text: legacy.text,
+                    // 旧版模式存在前端 localStorage，迁移过来时留空由前端补齐
+                    mode: String::new(),
+                    created_at: legacy.updated_at,
+                    updated_at: legacy.updated_at,
+                }],
+                active_id: id,
+            };
+        }
+    }
+
+    NotesSnapshot::default()
 }
 
-fn write_note_file(app: &AppHandle, text: &str) -> Result<(), String> {
+fn write_notes_file(app: &AppHandle, snapshot: &NotesSnapshot) -> Result<(), String> {
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
-    write_note_at(&dir, text)
+    write_notes_at(&dir, snapshot)
 }
 
-fn read_note_file(app: &AppHandle) -> NoteSnapshot {
+fn read_notes_file(app: &AppHandle) -> NotesSnapshot {
     match app.path().app_data_dir() {
-        Ok(dir) => read_note_at(&dir),
+        Ok(dir) => read_notes_at(&dir),
         Err(error) => {
-            log_debug(app, &format!("note: 无法定位数据目录 {error}"));
-            NoteSnapshot::default()
+            log_debug(app, &format!("notes: 无法定位数据目录 {error}"));
+            NotesSnapshot::default()
         }
     }
 }
 
-/// 把内存里的草稿写入磁盘；没有改动时直接跳过
-fn flush_note(app: &AppHandle) -> Result<(), String> {
+/// 把内存里的快照写入磁盘；没有改动时直接跳过
+fn flush_notes(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
-    if !state.note_dirty.swap(false, Ordering::SeqCst) {
+    if !state.notes_dirty.swap(false, Ordering::SeqCst) {
         return Ok(());
     }
-    let text = state
-        .note_text
+    let snapshot = state
+        .notes
         .lock()
         .map_err(|error| error.to_string())?
         .clone();
-    match write_note_file(app, &text) {
+    match write_notes_file(app, &snapshot) {
         Ok(()) => {
-            log_debug(app, &format!("note: saved {} chars", text.chars().count()));
+            log_debug(
+                app,
+                &format!(
+                    "notes: saved {} notes / {} chars",
+                    snapshot.notes.len(),
+                    snapshot
+                        .notes
+                        .iter()
+                        .map(|note| note.text.chars().count())
+                        .sum::<usize>()
+                ),
+            );
             Ok(())
         }
         Err(error) => {
             // 写失败保留脏标记，下个周期重试
-            state.note_dirty.store(true, Ordering::SeqCst);
-            log_debug(app, &format!("note: save failed {error}"));
+            state.notes_dirty.store(true, Ordering::SeqCst);
+            log_debug(app, &format!("notes: save failed {error}"));
             Err(error)
         }
     }
@@ -432,7 +516,7 @@ fn safe_mode(app: &AppHandle) {
         *mode = NoteMode::Blind;
     }
     // 一键安全也要把当前文本落盘，避免隐藏窗口后进程被强杀丢内容
-    let _ = flush_note(app);
+    let _ = flush_notes(app);
     // 已经整体清空了，作废还在排队的自动清除任务
     app.state::<AppState>()
         .clipboard_seq
@@ -512,43 +596,64 @@ fn set_mode(state: State<'_, AppState>, note_mode: String) -> Result<(), String>
     Ok(())
 }
 
-/// 启动时读回上次的正文（含备份兜底）
+/// 启动时读回全部笔记（含备份兜底与 v1 迁移）
 #[tauri::command]
-fn load_note(app: AppHandle) -> Result<NoteSnapshot, String> {
-    let snapshot = read_note_file(&app);
+fn load_notes(app: AppHandle) -> Result<NotesSnapshot, String> {
+    let snapshot = read_notes_file(&app);
     log_debug(
         &app,
-        &format!("note: load {} chars", snapshot.text.chars().count()),
+        &format!(
+            "notes: load {} notes, active={}",
+            snapshot.notes.len(),
+            snapshot.active_id
+        ),
     );
     Ok(snapshot)
 }
 
 /// 笔记文件路径，设置面板里展示，方便用户手动备份/找回
 #[tauri::command]
-fn note_path(app: AppHandle) -> Result<String, String> {
-    Ok(note_file(&app)?.display().to_string())
+fn notes_path(app: AppHandle) -> Result<String, String> {
+    Ok(notes_file(&app)?.display().to_string())
 }
 
-/// 每次输入只推草稿到内存（很轻），真正落盘交给后台线程
+/// 每次改动只把整份快照推给内存（很轻），真正落盘交给后台线程
 #[tauri::command]
-fn note_draft(state: State<'_, AppState>, text: String) -> Result<(), String> {
-    let mut current = state.note_text.lock().map_err(|error| error.to_string())?;
-    if *current != text {
-        *current = text;
-        state.note_dirty.store(true, Ordering::SeqCst);
+fn notes_draft(
+    state: State<'_, AppState>,
+    notes: Vec<NoteEntry>,
+    active_id: String,
+) -> Result<(), String> {
+    let mut current = state.notes.lock().map_err(|error| error.to_string())?;
+    if current.notes != notes || current.active_id != active_id {
+        *current = NotesSnapshot {
+            version: NOTES_VERSION,
+            notes,
+            active_id,
+        };
+        state.notes_dirty.store(true, Ordering::SeqCst);
     }
     Ok(())
 }
 
-/// 立即保存：窗口失焦、页面隐藏、切后台等关键时刻调用
+/// 立即保存：窗口失焦、页面隐藏、切换 tab 等关键时刻调用
 #[tauri::command]
-fn save_note(app: AppHandle, state: State<'_, AppState>, text: String) -> Result<(), String> {
+fn save_notes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    notes: Vec<NoteEntry>,
+    active_id: String,
+) -> Result<(), String> {
     {
-        let mut current = state.note_text.lock().map_err(|error| error.to_string())?;
-        *current = text;
+        let mut current = state.notes.lock().map_err(|error| error.to_string())?;
+        *current = NotesSnapshot {
+            version: NOTES_VERSION,
+            notes,
+            active_id,
+        };
     }
-    state.note_dirty.store(true, Ordering::SeqCst);
-    flush_note(&app)
+    state.notes_dirty.store(true, Ordering::SeqCst);
+    flush_notes(&app)
 }
 
 #[tauri::command]
@@ -719,10 +824,10 @@ pub fn run() {
             set_mode,
             get_shortcuts,
             update_shortcuts,
-            load_note,
-            note_path,
-            note_draft,
-            save_note,
+            load_notes,
+            notes_path,
+            notes_draft,
+            save_notes,
             show_window,
             hide_window,
             toggle_window_command,
@@ -761,13 +866,13 @@ pub fn run() {
                         api.prevent_close();
                         let _ = take_reveal(window.app_handle());
                         // 关窗前先落盘，隐藏窗口后 WebView 仍存活但别留悬念
-                        let _ = flush_note(window.app_handle());
+                        let _ = flush_notes(window.app_handle());
                         let _ = window.hide();
                     }
                 });
             }
 
-            // 后台落盘：前端只把草稿推内存，这里定时原子写文件。
+            // 后台落盘：前端只把快照推内存，这里定时原子写文件。
             // 进程被强杀时最多丢一个间隔内的输入；正常退出由 RunEvent::Exit 补一次。
             {
                 let handle = app.handle().clone();
@@ -776,7 +881,7 @@ pub fn run() {
                     if SHUTDOWN.load(Ordering::SeqCst) {
                         break;
                     }
-                    let _ = flush_note(&handle);
+                    let _ = flush_notes(&handle);
                 });
             }
 
@@ -796,7 +901,9 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
-            let clear_item = MenuItem::with_id(app, "clear", "清空内容", true, None::<&str>)?;
+            let new_note_item = MenuItem::with_id(app, "new_note", "新建笔记", true, None::<&str>)?;
+            let clear_item =
+                MenuItem::with_id(app, "clear", "清空当前笔记", true, None::<&str>)?;
             let safe_item = MenuItem::with_id(app, "safe", "一键安全", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出应用", true, None::<&str>)?;
             let menu = Menu::with_items(
@@ -805,6 +912,7 @@ pub fn run() {
                     &show_hide_item,
                     &peek_item,
                     &toggle_mode_item,
+                    &new_note_item,
                     &clear_item,
                     &safe_item,
                     &quit_item,
@@ -836,6 +944,9 @@ pub fn run() {
                         };
                         let _ = app.emit(EVENT_MODE, next.as_str());
                     }
+                    "new_note" => {
+                        let _ = app.emit(EVENT_NEW, ());
+                    }
                     "clear" => {
                         let state = app.state::<AppState>();
                         if let Ok(has_text) = state.has_text.lock() {
@@ -847,7 +958,7 @@ pub fn run() {
                     "safe" => safe_mode(app),
                     "quit" => {
                         // 退出前把最后一份草稿写下去，正常关闭不丢字
-                        let _ = flush_note(app);
+                        let _ = flush_notes(app);
                         app.exit(0);
                     }
                     _ => {}
@@ -863,7 +974,7 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             // 正常退出：先停后台线程，再补一次全量保存
             SHUTDOWN.store(true, Ordering::SeqCst);
-            let _ = flush_note(handle);
+            let _ = flush_notes(handle);
         }
     });
 }
@@ -873,47 +984,134 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("blanknote-{name}-{}", now_ms()));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("blanknote-{name}-{stamp}"));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
 
+    fn note(id: &str, text: &str) -> NoteEntry {
+        NoteEntry {
+            id: id.to_string(),
+            title: String::new(),
+            text: text.to_string(),
+            mode: "plain".to_string(),
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn snapshot(notes: Vec<NoteEntry>, active: &str) -> NotesSnapshot {
+        NotesSnapshot {
+            version: NOTES_VERSION,
+            notes,
+            active_id: active.to_string(),
+        }
+    }
+
     #[test]
-    fn note_roundtrip_keeps_unicode_and_newlines() {
+    fn notes_roundtrip_keeps_unicode_and_newlines() {
         let dir = temp_dir("roundtrip");
         let text = "第一行\n第二行\n\ttab 和 emoji 🚀";
-        write_note_at(&dir, text).expect("write");
-        let loaded = read_note_at(&dir);
-        assert_eq!(loaded.text, text);
-        assert_eq!(loaded.version, NOTE_VERSION);
-        assert!(!dir.join(format!("{NOTE_FILE}.tmp")).exists(), "临时文件应已替换");
+        let mut mimic = note("b", "第二条");
+        mimic.mode = "mimic".to_string();
+        let written = snapshot(vec![note("a", text), mimic], "b");
+        write_notes_at(&dir, &written).expect("write");
+
+        let loaded = read_notes_at(&dir);
+        assert_eq!(loaded.version, NOTES_VERSION);
+        assert_eq!(loaded.notes.len(), 2);
+        assert_eq!(loaded.notes[0].text, text);
+        assert_eq!(loaded.notes[1].text, "第二条");
+        assert_eq!(loaded.notes[1].mode, "mimic", "每条笔记的模式要原样保存");
+        assert_eq!(loaded.active_id, "b");
+        assert!(
+            !dir.join(format!("{NOTES_FILE}.tmp")).exists(),
+            "临时文件应已替换"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn note_backup_restores_previous_version() {
+    fn note_without_mode_field_still_loads() {
+        let dir = temp_dir("no-mode");
+        // v2 早期文件没有 mode 字段：serde default 兜成空串，由前端补默认模式
+        fs::write(
+            dir.join(NOTES_FILE),
+            r#"{"version":2,"activeId":"a","notes":[{"id":"a","text":"正文"}]}"#,
+        )
+        .expect("write");
+        let loaded = read_notes_at(&dir);
+        assert_eq!(loaded.notes.len(), 1);
+        assert_eq!(loaded.notes[0].text, "正文");
+        assert_eq!(loaded.notes[0].mode, "");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn notes_backup_restores_previous_version() {
         let dir = temp_dir("backup");
-        write_note_at(&dir, "第一版").expect("write v1");
-        write_note_at(&dir, "第二版").expect("write v2");
+        write_notes_at(&dir, &snapshot(vec![note("a", "第一版")], "a")).expect("write v1");
+        write_notes_at(&dir, &snapshot(vec![note("a", "第二版")], "a")).expect("write v2");
 
         // 备份文件里保留上一版
-        let backup: NoteSnapshot =
-            serde_json::from_str(&fs::read_to_string(dir.join(NOTE_BACKUP)).expect("read bak"))
+        let backup: NotesSnapshot =
+            serde_json::from_str(&fs::read_to_string(dir.join(NOTES_BACKUP)).expect("read bak"))
                 .expect("parse bak");
-        assert_eq!(backup.text, "第一版");
+        assert_eq!(backup.notes[0].text, "第一版");
 
         // 主文件损坏（例如被外部程序写坏）时回退到备份
-        fs::write(dir.join(NOTE_FILE), "not json at all").expect("corrupt main");
-        assert_eq!(read_note_at(&dir).text, "第一版");
+        fs::write(dir.join(NOTES_FILE), "not json at all").expect("corrupt main");
+        assert_eq!(read_notes_at(&dir).notes[0].text, "第一版");
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn note_missing_file_is_empty() {
+    fn notes_missing_file_is_empty() {
         let dir = temp_dir("missing");
-        let loaded = read_note_at(&dir);
-        assert_eq!(loaded.text, "");
+        let loaded = read_notes_at(&dir);
+        assert!(loaded.notes.is_empty());
+        assert_eq!(loaded.version, NOTES_VERSION);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_single_note_is_migrated() {
+        let dir = temp_dir("legacy");
+        fs::write(
+            dir.join(LEGACY_NOTE_FILE),
+            r#"{"version":1,"text":"旧版正文","updatedAt":12345}"#,
+        )
+        .expect("write legacy");
+
+        let loaded = read_notes_at(&dir);
+        assert_eq!(loaded.notes.len(), 1);
+        assert_eq!(loaded.notes[0].text, "旧版正文");
+        assert_eq!(loaded.notes[0].updated_at, 12345);
+        assert_eq!(loaded.active_id, loaded.notes[0].id);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshot_repairs_duplicate_ids_and_bad_active() {
+        let raw = NotesSnapshot {
+            version: 1,
+            notes: vec![note("相同", "一"), note("相同", "二"), note("", "三")],
+            active_id: "不存在".to_string(),
+        };
+        let fixed = normalize_snapshot(raw);
+        assert_eq!(fixed.version, NOTES_VERSION);
+        assert_eq!(fixed.active_id, fixed.notes[0].id);
+
+        let mut ids: Vec<&str> = fixed.notes.iter().map(|item| item.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), fixed.notes.len(), "id 必须唯一");
+        assert!(fixed.notes.iter().all(|item| !item.id.is_empty()));
+        assert_eq!(fixed.notes[1].text, "二", "修正 id 不应改正文顺序");
     }
 
     #[test]

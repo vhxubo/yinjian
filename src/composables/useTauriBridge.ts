@@ -5,6 +5,7 @@ import { useNote, type ShortcutSettings } from './useNote'
 
 const EVENT_MODE = 'blanknote://mode-changed'
 const EVENT_CLEAR = 'blanknote://clear-requested'
+const EVENT_NEW = 'blanknote://new-note-requested'
 const EVENT_FOCUS = 'blanknote://focus-requested'
 const EVENT_SAFE = 'blanknote://safe-mode'
 const EVENT_REVEAL = 'blanknote://reveal-start'
@@ -19,8 +20,8 @@ export function useTauriBridge(): void {
   async function init(): Promise<void> {
     note.applyTheme()
 
-    // 先读回上次的正文，再同步状态给托盘，避免托盘菜单读到旧内容
-    await note.hydrateNote()
+    // 先读回上次的笔记，再同步状态给托盘，避免托盘菜单读到旧内容
+    await note.hydrateNotes()
 
     if (!isTauri()) return
 
@@ -31,13 +32,18 @@ export function useTauriBridge(): void {
 
     unlisteners.push(
       await listen<string>(EVENT_MODE, ({ payload }) => {
-        // 托盘三态轮转：plain / blind / mimic
-        note.setMode(payload === 'mimic' || payload === 'plain' ? payload : 'blind', false)
+        // 托盘三态轮转：plain / blind / mimic（只改当前 tab 的模式，随笔记保存）
+        note.setMode(payload === 'mimic' || payload === 'plain' ? payload : 'blind')
       }),
     )
     unlisteners.push(
       await listen(EVENT_CLEAR, () => {
         note.clearText()
+      }),
+    )
+    unlisteners.push(
+      await listen(EVENT_NEW, () => {
+        note.createNoteTab()
       }),
     )
     unlisteners.push(

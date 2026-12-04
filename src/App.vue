@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import TitleBar from './components/TitleBar.vue'
+import NoteTabs from './components/NoteTabs.vue'
 import PlainInput from './components/PlainInput.vue'
 import BlindInput from './components/BlindInput.vue'
 import MimicInput from './components/MimicInput.vue'
@@ -11,7 +12,19 @@ import { useTauriBridge } from './composables/useTauriBridge'
 import { usePrivacyGuard } from './composables/usePrivacyGuard'
 import { copyRealText } from './lib/clipboard'
 
-const { mode, realText, clearText, restored, notice } = useNote()
+const {
+  mode,
+  realText,
+  notes,
+  activeId,
+  clearText,
+  restored,
+  notice,
+  createNoteTab,
+  closeNoteTab,
+  selectNote,
+  cycleNote,
+} = useNote()
 useTauriBridge()
 // 空闲自动隐蔽 + 失焦切盲打
 usePrivacyGuard()
@@ -41,9 +54,41 @@ function clearAll(): void {
   notify('已清空')
 }
 
-/** 设置面板按 Esc 关闭 */
+/** 设置面板按 Esc 关闭；Ctrl/Cmd 组合键负责 tab 管理 */
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && settingsOpen.value) settingsOpen.value = false
+  if (event.key === 'Escape' && settingsOpen.value) {
+    settingsOpen.value = false
+    return
+  }
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+
+  const key = event.key.toLowerCase()
+  // Ctrl+T 新建
+  if (key === 't' && !event.shiftKey) {
+    event.preventDefault()
+    createNoteTab()
+    return
+  }
+  // Ctrl+W 关闭当前 tab；只剩一个时保留
+  if (key === 'w' && !event.shiftKey) {
+    event.preventDefault()
+    if (!closeNoteTab(activeId.value)) notify('至少保留一个笔记')
+    return
+  }
+  // Ctrl+Tab / Ctrl+Shift+Tab 左右循环
+  if (key === 'tab') {
+    event.preventDefault()
+    cycleNote(event.shiftKey ? -1 : 1)
+    return
+  }
+  // Ctrl+1…9 直接跳转
+  if (!event.shiftKey && key >= '1' && key <= '9') {
+    const target = notes.value[Number(key) - 1]
+    if (target) {
+      event.preventDefault()
+      selectNote(target.id)
+    }
+  }
 }
 
 /** 焦点不在输入框时，Ctrl/Cmd+C 也强制写入原文 */
@@ -90,6 +135,8 @@ onUnmounted(() => {
       @open-settings="settingsOpen = true"
       @close-settings="settingsOpen = false"
     />
+
+    <NoteTabs />
 
     <main class="relative min-h-0 flex-1">
       <PlainInput v-if="mode === 'plain'" />
