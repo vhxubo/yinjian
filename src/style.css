@@ -1,0 +1,199 @@
+@import 'tailwindcss';
+
+/* Tailwind v4: 由 .dark 类控制深色模式，而非系统偏好 */
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --caret: #2563eb;
+  --surface: #f8fafc;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+:root.dark {
+  color-scheme: dark;
+  --caret: #93c5fd;
+  --surface: #0b1120;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  background: var(--surface);
+}
+
+/* ---------- 编辑器：两层严格对齐 ----------
+   textarea 持有真实文本（透明），下层 div 绘制等长伪装文本。
+   两层字体/行高/内边距完全一致，保证光标与字符位置逐字对齐。 */
+.editor-layer {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border: 0;
+  padding: 14px 16px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 28px;
+  letter-spacing: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  tab-size: 2;
+}
+
+/* 真实输入层：字符不可见，光标清晰，选中/高亮同样不泄露文字 */
+.stealth-input {
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  background: transparent !important;
+  caret-color: var(--caret);
+  resize: none;
+  outline: none;
+  scrollbar-width: none;
+  -webkit-user-drag: none;
+  user-drag: none;
+}
+
+.stealth-input::-webkit-scrollbar {
+  display: none;
+}
+
+/* 任何选中态都保持前景/背景全透明，避免 WebView 绘制出真实文本。
+   注意：Chromium/WebView2 不认识 ::spelling-error / ::grammar-error / ::-moz-selection，
+   选择器列表中只要有一个无效项，整条规则都会被丢弃，因此必须拆成独立规则。 */
+.stealth-input::selection {
+  background: transparent !important;
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  text-shadow: none !important;
+}
+
+.stealth-input::-moz-selection {
+  background: transparent !important;
+  color: transparent !important;
+  text-shadow: none !important;
+}
+
+.stealth-input::target-text {
+  background: transparent !important;
+  color: transparent !important;
+}
+
+/* 伪装模式选中时也不显示任何高亮，文字仍只来自下层伪装展示层 */
+.mode-mimic .stealth-input::selection {
+  background: transparent !important;
+}
+
+.mode-mimic .stealth-input::-moz-selection {
+  background: transparent !important;
+}
+
+.mimic-layer {
+  overflow: hidden;
+  color: #475569;
+  pointer-events: none;
+  user-select: none;
+}
+
+.dark .mimic-layer {
+  color: #cbd5e1;
+}
+
+/* ---------- 按住查看：原文覆盖层 ----------
+   按下快捷键时铺满编辑区，用近乎不透明的底色盖住伪装层/透明输入层，
+   松开立刻移除（不加离场过渡，避免文字残留）。 */
+.reveal-overlay {
+  pointer-events: none;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(12px);
+  animation: reveal-in 80ms ease-out;
+}
+
+@keyframes reveal-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.reveal-body {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 14px 16px 32px;
+  overflow: hidden;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-weight: 400;
+  line-height: 1.75;
+  letter-spacing: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  tab-size: 2;
+  color: #0f172a;
+  user-select: none;
+}
+
+.dark .reveal-body {
+  color: #e8eef8;
+}
+
+/* 超长文本：字号到下限仍放不下时允许滚动查看全文 */
+.reveal-body-scroll {
+  overflow-y: auto;
+  pointer-events: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(148 163 184 / 0.5) transparent;
+}
+
+.reveal-body-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.reveal-body-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgb(148 163 184 / 0.5);
+}
+
+.reveal-hint {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  border-radius: 999px;
+  border: 1px solid rgb(148 163 184 / 0.3);
+  padding: 1px 8px;
+  font-size: 10px;
+  line-height: 16px;
+  color: #64748b;
+  /* 不透明底色：滚动查看时不会让底下的文字透出来 */
+  background: var(--surface);
+}
+
+.dark .reveal-hint {
+  color: #94a3b8;
+  border-color: rgb(148 163 184 / 0.26);
+}
+
+/* 设置面板中的普通输入框 */
+.plain-input {
+  color: #0f172a;
+  caret-color: #2563eb;
+}
+
+.dark .plain-input {
+  color: #e2e8f0;
+  caret-color: #93c5fd;
+}

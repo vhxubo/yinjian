@@ -1,0 +1,21 @@
+[package]
+name = "blanknote"
+version = "0.1.0"
+description = "BlankNote - discreet desktop note with blind and mimic modes"
+authors = ["BlankNote"]
+edition = "2021"
+rust-version = "1.94"
+
+[lib]
+name = "blanknote_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.0", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2.4.1"
+tauri-plugin-clipboard-manager = "2.5.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

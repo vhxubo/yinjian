@@ -1,0 +1,136 @@
+# BlankNote
+
+基于 **Tauri 2.0 + TypeScript + Vue 3 + Tailwind CSS 4** 的跨平台桌面隐写笔记。
+真实文本始终保存在输入框中；盲打模式全透明，伪装模式在文字下方绘制等长日志/配置/文章文案。复制时始终输出原文。
+支持全局快捷键：显示/隐藏、**按住查看原文（按下显示全部原文，松开立即隐藏）**、一键安全。
+
+## 环境要求
+
+| 项 | 版本 |
+| --- | --- |
+| Node.js | ≥ 20.19 |
+| Rust | ≥ 1.94（全局快捷键与剪贴板插件要求） |
+| Windows | MSVC C++ 生成工具 + Edge WebView2 Runtime |
+| macOS | Xcode Command Line Tools |
+| Linux | `webkit2gtk-4.1`、`libayatana-appindicator3` 等 Tauri 系统依赖 |
+
+## 从零初始化
+
+```bash
+# 1. 创建项目（本仓库已是初始化后的结果）
+pnpm create vite@latest blanknote -- --template vue-ts
+cd blanknote
+
+# 2. 安装前端依赖
+pnpm add @tauri-apps/api @tauri-apps/plugin-clipboard-manager @tauri-apps/plugin-global-shortcut
+pnpm add -D @tauri-apps/cli tailwindcss @tailwindcss/vite
+
+# 3. 初始化 Tauri 2（交互式填写 productName / identifier）
+pnpm tauri init
+
+# 4. 添加 Rust 插件（也可用 pnpm tauri add）
+cd src-tauri
+cargo add tauri --features tray-icon
+cargo add tauri-plugin-global-shortcut tauri-plugin-clipboard-manager serde_json
+cargo add serde --features derive
+cd ..
+
+# 5. 开发 / 打包
+pnpm tauri dev
+pnpm tauri build
+```
+
+> 本仓库已包含 `src-tauri/capabilities/default.json`、`tauri.conf.json`、托盘/快捷键/剪贴板实现与图标，可直接执行第 5 步。
+
+## 目录结构
+
+```text
+BlankNote/
+├── index.html
+├── package.json
+├── tsconfig.json
+├── vite.config.ts                 # Vite 5173 固定端口（127.0.0.1）+ Vue + Tailwind v4 插件
+├── src/
+│   ├── main.ts
+│   ├── style.css                  # Tailwind 入口 + 透明文字/透明选区/等宽对齐层
+│   ├── App.vue                    # 主布局、复制/清空、Esc 关闭设置、全局 copy 兜底
+│   ├── components/
+│   │   ├── TitleBar.vue            # 自绘标题栏：拖拽区、模式切换、动作、最小化/隐藏
+│   │   ├── ModeSwitch.vue         # 盲打 / 伪装极简切换
+│   │   ├── BlindInput.vue         # 模式一：透明输入框
+│   │   ├── MimicInput.vue         # 模式二：透明输入层 + 伪装展示层
+│   │   ├── RevealOverlay.vue      # 按住快捷键时覆盖展示全部原文
+│   │   └── SettingsPanel.vue      # 伪装模板、偏移、快捷键配置
+│   ├── composables/
+│   │   ├── useNote.ts             # 单例状态：realText / 模式 / 主题 / 持久化
+│   │   └── useTauriBridge.ts      # 托盘与快捷键事件监听
+│   └── lib/
+│       ├── mimic.ts               # 按长度 + 字符宽度循环映射伪装文案
+│       └── clipboard.ts           # 原文复制：clipboardData → 后端 write_secret → 插件兜底
+└── src-tauri/
+    ├── Cargo.toml
+    ├── build.rs
+    ├── tauri.conf.json            # 窗口尺寸、frontendDist、bundle 图标
+    ├── capabilities/default.json  # 权限声明（见下）
+    ├── icons/                     # 32/128/256 PNG、ico、icns
+    └── src/
+        ├── main.rs
+        └── lib.rs                 # 托盘菜单、关闭到托盘、全局快捷键、剪贴板命令
+```
+
+## 关键实现
+
+### 盲打隐形
+- `color` / `-webkit-text-fill-color` / `::selection` 前景背景全部 `transparent`，选中/高亮时同样不显示真实文本。
+- 选中态规则按伪元素拆开写：`::selection` 与 `::-moz-selection` 不能放在同一选择器列表中，否则 Chromium/WebView2 会因无法识别的伪元素丢弃整条规则，导致全选出现蓝底白字。
+- 禁用拖拽选中（`@dragstart.prevent` + `-webkit-user-drag: none`），避免拖拽预览泄露文字。
+- `caret-color` 保留可见闪烁光标；`spellcheck=false` 防止波浪线泄露。
+- 原生 textarea 持有真实文本，Ctrl/Cmd+A → Ctrl/Cmd+C 复制完整原文。
+
+### 伪装文案
+- textarea 仍持有 `realText`（透明）；下层 div 绘制 `buildMimicText(realText)`。
+- 按 **UTF-16 单元 1:1** 映射：宽字符取中文源、窄字符取 ASCII 源、换行原位保留。
+- 两层共用 `.editor-layer`（等宽字体、行高、padding、白空格策略），滚动同步，光标与字符逐字对齐。
+- IME：组合期间的临时文本不提交；`compositionend` 用最终 value 更新 `realText`。
+- 输入、退格、选区替换、粘贴、剪切全部交给原生 textarea，天然不错位、不丢字。
+- `copy` / `cut` 事件被拦截，写入剪贴板的永远是原文；后端 `write_secret` 避免进入剪贴板历史。
+
+### 托盘与快捷键
+- 关闭按钮 → `WindowEvent::CloseRequested` 拦截并隐藏窗口；托盘“退出应用”才真正 `app.exit(0)`。
+- 窗口无系统边框（`decorations: false`），标题栏由 `TitleBar.vue` 自绘：`data-tauri-drag-region` 负责拖动与双击最大化，按钮区可点击；右上角为最小化与“隐藏到托盘”。
+- 托盘菜单：显示/隐藏窗口、查看原文（5 秒后自动隐藏）、切换盲打/伪装、清空内容、一键安全、退出应用。
+- 默认快捷键：
+  | 快捷键 | 作用 |
+  | --- | --- |
+  | `Alt+Shift+B` | 显示 / 隐藏窗口 |
+  | `Alt+Shift+P` | 按住查看原文：按下显示全部原文，松开立即隐藏 |
+  | `Ctrl+Shift+H` | 一键安全（清剪贴板 + 切回盲打 + 隐藏） |
+- 设置面板可修改三条快捷键，并持久化到配置目录（`shortcuts.json`，缺字段时回退默认值）。
+- 按住查看原文：`bind_shortcuts` 同时处理 `ShortcutState::Pressed` 与 `Released` —— 按下 `start_reveal`（窗口没显示先 `reveal_window` 亮出来，再 `emit` `blanknote://reveal-start`），松开 `end_reveal`（`emit` `blanknote://reveal-end`，窗口原本是隐藏的就重新隐藏）。
+- 覆盖层在 `RevealOverlay.vue`：`z-40` 铺满编辑区、底色近乎不透明并带模糊，盖住透明输入层与伪装层；文字直接读 `realText`，所以盲打/伪装两种模式都能看到原文。字号按内容高度自适应（14px 起，最低 8px），让整篇原文一屏放下；极端长文本缩到下限仍放不下时自动切换为可滚动查看。松开即 `v-if` 移除，不加离场过渡，避免文字残留。
+- 状态用 `AppState.reveal_active` + `reveal_seq` 双保险：连续按下不会把“原本隐藏”误记成“原本可见”；每次开始/结束都自增 `reveal_seq`，30 秒兜底线程只在令牌未变时才收起，防止松开事件丢失导致原文一直亮着。
+- 前端额外兜底：窗口 `blur` 且已展示超过 600ms 时调用 `end_reveal_command` 立即收起（刚显示时的失焦抖动会忽略）。
+- 「看不见」的三类成因都已处理：`reveal_window` 先 `unminimize` 再 `show`（最小化状态也能亮出来）、窗口落在屏幕外时自动 `center`、查看原文期间临时 `set_always_on_top(true)` 保证不被前台窗口压住，结束时复位。
+- 调试：dev 构建会把快捷键注册结果、`reveal` 的 visible/minimized/pos、`reveal: start/end` 与超时记录到配置目录 `debug.log`（release 不写）。
+
+### 权限声明（`src-tauri/capabilities/default.json`）
+- 核心：`core:default`、`core:window:allow-show/hide/close/minimize/toggle-maximize/start-dragging/set-focus/is-visible`、`core:app:allow-exit/app-hide/app-show`、`core:event:default`
+- 插件：`global-shortcut:allow-is-registered/register/unregister`、`clipboard-manager:allow-write-text/clear`
+
+## 运行与打包
+
+```bash
+pnpm tauri dev              # 开发模式（同时启动 Vite 5173 与 Rust）
+pnpm tauri build            # 生成安装包：src-tauri/target/release/bundle/
+pnpm tauri build --no-bundle  # 只生成 exe，不生成 MSI/NSIS（无需 WiX）
+pnpm build                  # 仅前端类型检查 + 构建
+pnpm typecheck              # 仅类型检查
+```
+
+> Windows 上生成 MSI 需安装 WiX Toolset 3/4；生成 NSIS 安装包需 NSIS。国内网络可将 `RUSTUP_DIST_SERVER` 设为 `https://mirrors.tuna.tsinghua.edu.cn/rustup` 后安装 Rust。
+
+## 说明
+
+- 伪装文案只是视觉掩护，**不是加密**；系统截图、内存抓取或剪贴板历史仍可能泄露内容。
+- `write_secret` 在支持的平台上会提示剪贴板管理器不要记录；不支持时自动回退到普通写入。
+- 浏览器预览（`pnpm dev`）下 Tauri 能力不可用，复制会退回 `navigator.clipboard`，托盘/快捷键无效。

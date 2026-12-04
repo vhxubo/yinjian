@@ -1,0 +1,156 @@
+<script setup lang="ts">
+import { ref, watch } from 'vue'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { useNote, type ShortcutSettings } from '../composables/useNote'
+import { MIMIC_PRESETS } from '../lib/mimic'
+
+const props = defineProps<{ open: boolean }>()
+const { mimicTemplate, templateOffset, shortcuts, setShortcuts, resetTemplate } = useNote()
+
+const draft = ref<ShortcutSettings>({ ...shortcuts.value })
+const error = ref('')
+const saved = ref(false)
+
+watch(
+  shortcuts,
+  (value) => {
+    draft.value = { ...value }
+  },
+  { deep: true },
+)
+
+function applyPreset(template: string): void {
+  mimicTemplate.value = template
+  templateOffset.value = 0
+}
+
+/** 试一下：让后端做一次定时查看，确认覆盖层能正常展示原文 */
+function tryReveal(): void {
+  if (isTauri()) void invoke('reveal_now').catch(() => {})
+}
+
+async function saveShortcuts(): Promise<void> {
+  error.value = ''
+  saved.value = false
+  if (!draft.value.toggle.trim() || !draft.value.safe.trim() || !draft.value.peek.trim()) {
+    error.value = '快捷键不能为空'
+    return
+  }
+  const failure = await setShortcuts({
+    toggle: draft.value.toggle.trim(),
+    safe: draft.value.safe.trim(),
+    peek: draft.value.peek.trim(),
+  })
+  if (failure) {
+    error.value = `注册失败：${failure}`
+    return
+  }
+  saved.value = true
+  setTimeout(() => (saved.value = false), 1800)
+}
+</script>
+
+<template>
+  <Transition
+    enter-active-class="transition-opacity duration-150"
+    leave-active-class="transition-opacity duration-150"
+    enter-from-class="opacity-0"
+    leave-to-class="opacity-0"
+  >
+    <div
+      v-if="props.open"
+      class="absolute inset-0 z-30 flex flex-col bg-white dark:bg-slate-900"
+      role="dialog"
+      aria-label="设置"
+    >
+      <div class="min-h-0 flex-1 space-y-6 overflow-y-auto px-4 py-4 text-sm">
+        <section class="space-y-2">
+          <h3 class="text-[11px] font-medium tracking-wide text-slate-400 dark:text-slate-500">伪装文案</h3>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="preset in MIMIC_PRESETS"
+              :key="preset.id"
+              type="button"
+              class="rounded-md border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 transition-colors hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-blue-500/60"
+              @click="applyPreset(preset.template)"
+            >
+              {{ preset.label }}
+            </button>
+            <button
+              type="button"
+              class="rounded-md border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 transition-colors hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-blue-500/60"
+              @click="resetTemplate"
+            >
+              默认
+            </button>
+          </div>
+          <textarea
+            v-model="mimicTemplate"
+            class="plain-input h-24 w-full resize-none rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs leading-5 focus:border-blue-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:focus:border-blue-500"
+            spellcheck="false"
+            aria-label="自定义伪装文案"
+          />
+          <div class="flex items-center gap-2">
+            <label class="text-[11px] text-slate-500 dark:text-slate-400" for="offset">起始偏移</label>
+            <input
+              id="offset"
+              v-model.number="templateOffset"
+              type="number"
+              class="plain-input w-20 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs focus:border-blue-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:focus:border-blue-500"
+            />
+          </div>
+        </section>
+
+        <section class="space-y-2">
+          <h3 class="text-[11px] font-medium tracking-wide text-slate-400 dark:text-slate-500">快捷键</h3>
+          <label class="block text-[11px] text-slate-500 dark:text-slate-400">
+            显示 / 隐藏窗口
+            <input
+              v-model="draft.toggle"
+              type="text"
+              class="plain-input mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs focus:border-blue-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:focus:border-blue-500"
+              placeholder="Alt+Shift+B"
+            />
+          </label>
+          <label class="block text-[11px] text-slate-500 dark:text-slate-400">
+            一键安全（清剪贴板 + 隐藏）
+            <input
+              v-model="draft.safe"
+              type="text"
+              class="plain-input mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs focus:border-blue-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:focus:border-blue-500"
+              placeholder="Ctrl+Shift+H"
+            />
+          </label>
+          <label class="block text-[11px] text-slate-500 dark:text-slate-400">
+            按住查看原文（按下显示全部原文，松开立即隐藏）
+            <input
+              v-model="draft.peek"
+              type="text"
+              class="plain-input mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs focus:border-blue-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:focus:border-blue-500"
+              placeholder="Alt+Shift+P"
+            />
+          </label>
+          <div class="flex items-center gap-3 pt-1">
+            <button
+              type="button"
+              class="rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-blue-500"
+              @click="saveShortcuts"
+            >
+              应用
+            </button>
+            <button
+              type="button"
+              class="rounded-md border border-slate-200 px-2.5 py-1 text-[11px] text-slate-600 transition-colors hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-blue-500/60"
+              @click="tryReveal"
+            >
+              试一下
+            </button>
+            <span v-if="error" class="text-[11px] text-red-500">{{ error }}</span>
+            <span v-else-if="saved" class="text-[11px] text-green-600 dark:text-green-500">已生效</span>
+          </div>
+        </section>
+      </div>
+
+    </div>
+  </Transition>
+</template>
