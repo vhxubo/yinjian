@@ -1,11 +1,16 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { writeText } from '@tauri-apps/plugin-clipboard-manager'
+import { useNote } from '../composables/useNote'
 
 /**
  * 把原文写入系统剪贴板：
  * 1. copy 事件中同步写 clipboardData，保证事件结束时剪贴板已有内容；
  * 2. Tauri 下调用后端 write_secret（不进入剪贴板历史）；
  * 3. 后端失败时退回剪贴板插件；浏览器中退回 navigator.clipboard。
+ *
+ * 只要走后端，就会按隐私设置挂一个「延时自动清除」：到点后只在剪贴板仍是
+ * 这段原文时才清空，用户中途复制了别的内容不会被误删。清除逻辑放在 Rust 里，
+ * 窗口隐藏 / 页面挂起时也照常生效。
  */
 export async function copyRealText(text: string, clipboardData?: DataTransfer | null): Promise<boolean> {
   try {
@@ -15,8 +20,9 @@ export async function copyRealText(text: string, clipboardData?: DataTransfer | 
   }
 
   if (isTauri()) {
+    const clearAfterSeconds = useNote().clipboardClearDelay.value
     try {
-      await invoke('copy_to_clipboard', { text })
+      await invoke('copy_to_clipboard', { text, clearAfterSeconds })
       return true
     } catch {
       try {

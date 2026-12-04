@@ -1,12 +1,21 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { useNote, type ShortcutSettings } from '../composables/useNote'
+import { clampNumber, useNote, type ShortcutSettings } from '../composables/useNote'
 import { MIMIC_PRESETS } from '../lib/mimic'
+import ToggleSwitch from './ToggleSwitch.vue'
 
 const props = defineProps<{ open: boolean }>()
-const { mimicTemplate, templateOffset, shortcuts, setShortcuts, resetTemplate, notePath, saveNow } =
-  useNote()
+const {
+  mimicTemplate,
+  templateOffset,
+  shortcuts,
+  setShortcuts,
+  resetTemplate,
+  notePath,
+  saveNow,
+  privacy,
+} = useNote()
 
 const draft = ref<ShortcutSettings>({ ...shortcuts.value })
 const error = ref('')
@@ -29,6 +38,15 @@ function applyPreset(template: string): void {
 /** 试一下：让后端做一次定时查看，确认覆盖层能正常展示原文 */
 function tryReveal(): void {
   if (isTauri()) void invoke('reveal_now').catch(() => {})
+}
+
+/** 数字输入失焦后收敛到合法区间，避免 0 分钟、空值或手滑多打个 0 */
+function clampIdleMinutes(): void {
+  privacy.value.idleMinutes = clampNumber(privacy.value.idleMinutes, 1, 120, 5)
+}
+
+function clampClipboardSeconds(): void {
+  privacy.value.clipboardClearSeconds = clampNumber(privacy.value.clipboardClearSeconds, 5, 600, 30)
 }
 
 /** 手动触发一次立即保存，给「已经写进去了」一个确定反馈 */
@@ -157,6 +175,64 @@ async function saveShortcuts(): Promise<void> {
             </button>
             <span v-if="error" class="text-[11px] text-red-500">{{ error }}</span>
             <span v-else-if="saved" class="text-[11px] text-green-600 dark:text-green-500">已生效</span>
+          </div>
+        </section>
+
+        <section class="space-y-3">
+          <h3 class="text-[11px] font-medium tracking-wide text-slate-400 dark:text-slate-500">隐私</h3>
+
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <p class="text-xs text-slate-600 dark:text-slate-300">空闲自动隐蔽</p>
+              <p class="mt-0.5 text-[10px] leading-4 text-slate-400 dark:text-slate-500">
+                普通模式下无操作达到设定时长，自动切到盲打，防止忘记切模式
+              </p>
+            </div>
+            <ToggleSwitch v-model="privacy.idleEnabled" label="空闲自动隐蔽" />
+          </div>
+          <div v-if="privacy.idleEnabled" class="flex items-center gap-2">
+            <input
+              v-model.number="privacy.idleMinutes"
+              type="number"
+              min="1"
+              max="120"
+              class="plain-input w-16 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs focus:border-blue-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:focus:border-blue-500"
+              aria-label="空闲分钟数"
+              @change="clampIdleMinutes"
+            />
+            <span class="text-[11px] text-slate-500 dark:text-slate-400">分钟后切盲打</span>
+          </div>
+
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <p class="text-xs text-slate-600 dark:text-slate-300">失焦立即切盲打</p>
+              <p class="mt-0.5 text-[10px] leading-4 text-slate-400 dark:text-slate-500">
+                切到其他窗口时立刻隐藏原文，回来再手动切回普通
+              </p>
+            </div>
+            <ToggleSwitch v-model="privacy.blurToBlind" label="失焦立即切盲打" />
+          </div>
+
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <p class="text-xs text-slate-600 dark:text-slate-300">复制后自动清除剪贴板</p>
+              <p class="mt-0.5 text-[10px] leading-4 text-slate-400 dark:text-slate-500">
+                到点后仅在剪贴板仍是这段原文时清空，中途复制别的内容不会误删
+              </p>
+            </div>
+            <ToggleSwitch v-model="privacy.clipboardClearEnabled" label="复制后自动清除剪贴板" />
+          </div>
+          <div v-if="privacy.clipboardClearEnabled" class="flex items-center gap-2">
+            <input
+              v-model.number="privacy.clipboardClearSeconds"
+              type="number"
+              min="5"
+              max="600"
+              class="plain-input w-16 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs focus:border-blue-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:focus:border-blue-500"
+              aria-label="剪贴板清除秒数"
+              @change="clampClipboardSeconds"
+            />
+            <span class="text-[11px] text-slate-500 dark:text-slate-400">秒后清除</span>
           </div>
         </section>
 

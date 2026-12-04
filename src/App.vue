@@ -8,10 +8,13 @@ import RevealOverlay from './components/RevealOverlay.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import { useNote } from './composables/useNote'
 import { useTauriBridge } from './composables/useTauriBridge'
+import { usePrivacyGuard } from './composables/usePrivacyGuard'
 import { copyRealText } from './lib/clipboard'
 
-const { mode, realText, clearText, restored } = useNote()
+const { mode, realText, clearText, restored, notice } = useNote()
 useTauriBridge()
+// 空闲自动隐蔽 + 失焦切盲打
+usePrivacyGuard()
 
 const settingsOpen = ref(false)
 const toast = ref('')
@@ -55,6 +58,13 @@ function onDocumentCopy(event: ClipboardEvent): void {
 /** 磁盘恢复完成后给一句确认，让“上次的内容还在”可见 */
 watch(restored, (done) => {
   if (done && realText.value.length > 0) notify('已恢复上次内容')
+})
+
+/** 自动隐蔽 / 剪贴板自清等后台动作，用同一条 toast 反馈 */
+watch(notice, (message) => {
+  if (!message) return
+  notify(message)
+  notice.value = ''
 })
 
 onMounted(() => {

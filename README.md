@@ -62,9 +62,11 @@ BlankNote/
 │   │   ├── BlindInput.vue         # 模式二：透明输入框
 │   │   ├── MimicInput.vue         # 模式三：透明输入层 + 伪装展示层
 │   │   ├── RevealOverlay.vue      # 按住快捷键时覆盖展示全部原文
-│   │   └── SettingsPanel.vue      # 伪装模板、偏移、快捷键配置、存储位置
+│   │   ├── ToggleSwitch.vue       # 设置面板用的轻量开关
+│   │   └── SettingsPanel.vue      # 伪装模板、偏移、快捷键、隐私策略、存储位置
 │   ├── composables/
-│   │   ├── useNote.ts             # 单例状态：realText / 模式 / 主题 / 磁盘恢复与落盘
+│   │   ├── useNote.ts             # 单例状态：realText / 模式 / 主题 / 隐私策略 / 磁盘恢复与落盘
+│   │   ├── usePrivacyGuard.ts     # 空闲自动隐蔽 + 窗口失焦切盲打
 │   │   └── useTauriBridge.ts      # 托盘与快捷键事件监听、启动恢复、退出前保存
 │   └── lib/
 │       ├── mimic.ts               # 按长度 + 字符宽度循环映射伪装文案
@@ -77,7 +79,7 @@ BlankNote/
     ├── icons/                     # 32/128/256 PNG、ico、icns
     └── src/
         ├── main.rs
-        └── lib.rs                 # 托盘菜单、关闭到托盘、全局快捷键、剪贴板、笔记文件存储
+        └── lib.rs                 # 托盘菜单、关闭到托盘、全局快捷键、剪贴板（含延时自清）、笔记文件存储
 ```
 
 ## 关键实现
@@ -108,6 +110,19 @@ BlankNote/
 - IME：组合期间的临时文本不提交；`compositionend` 用最终 value 更新 `realText`。
 - 输入、退格、选区替换、粘贴、剪切全部交给原生 textarea，天然不错位、不丢字。
 - `copy` / `cut` 事件被拦截，写入剪贴板的永远是原文；后端 `write_secret` 避免进入剪贴板历史。
+
+### 隐私兜底（空闲自动隐蔽 / 失焦切盲打 / 剪贴板自清）
+三个开关都在设置面板「隐私」区块，存 localStorage 的 `blanknote:privacy`，缺字段或值越界会收敛回默认（5 分钟 / 开 / 30 秒）。三项都**只在普通模式生效**：盲打与伪装本身不显示原文，再切一次只会打断用户。
+
+- **空闲自动隐蔽**（`usePrivacyGuard.ts`）：`pointerdown` / `pointermove` / `keydown` / `wheel` / `input` / `touchstart` / `focus` 任意事件都算「人还在」，每 5s 比对一次最后活动时间；超过 N 分钟仍停在普通模式就 `setMode('blind')`，并弹一句「已闲置 N 分钟，自动切到盲打」。
+  - 按住查看原文期间不抢（否则覆盖层会被强行撤掉）；页面处于 hidden 时不判断，回到前台重新起算，避免刚切回来就被判成闲置。
+  - 走的是和手动切换同一个 `setMode`，所以托盘状态、磁盘持久化、后端镜像都一致。
+- **失焦立即切盲打**：`window.blur` 后等 150ms 再确认 `isVisible()` 为真且未最小化，才切盲打 —— 隐藏到托盘、最小化也会触发 blur，但那不是泄露面，不该平白改模式。
+- **复制后延时清除剪贴板**：`copy_to_clipboard(text, clearAfterSeconds)` 写入后起一个后端线程，到点**先读回剪贴板**，只有内容仍然是这次写进去的原文才 `clear()`。
+  - `clipboard_seq` 令牌保证连续复制时只有最后一次的任务有效；`clear_clipboard` 与「一键安全」也会让排队任务作废。
+  - 比较时忽略 `\r`：Windows 剪贴板会把 `\n` 存成 `\r\n`，不归一化会误判成「内容已变」而永不清除。
+  - 剪贴板里是图片/文件、系统拒绝读取、或用户中途复制了别的内容 → 一律放过，宁可不清也不误删。
+  - 清除在 Rust 线程里完成，窗口隐藏或页面挂起时照常生效；清完 emit `blanknote://clipboard-cleared`，前端提示「剪贴板已自动清除」。浏览器预览（`pnpm dev`）没有这条能力。
 
 ### 托盘与快捷键
 - 关闭按钮 → `WindowEvent::CloseRequested` 拦截并隐藏窗口；托盘“退出应用”才真正 `app.exit(0)`。
@@ -149,6 +164,7 @@ pnpm typecheck              # 仅类型检查
 - 笔记文件 `note.json` 是**明文**存储，方便手动备份与找回，也意味着能读磁盘的人就能读到内容；敏感场景请自行加密磁盘或改用密码管理器。
 - 想手动找回/备份：设置面板「存储」里能看到完整路径，直接复制 `note.json` 即可；`note.bak.json` 是上一版。
 - `write_secret` 在支持的平台上会提示剪贴板管理器不要记录；不支持时自动回退到普通写入。
+- 剪贴板延时清除只清「当前剪贴板」：已经被 Windows 剪贴板历史、云同步或第三方剪贴板工具记录下来的条目不会跟着消失；那类工具仍需自行关闭历史功能。
 - 浏览器预览（`pnpm dev`）下 Tauri 能力不可用，复制会退回 `navigator.clipboard`，托盘/快捷键无效，正文只写 localStorage。
 - 自动化测试：`cd src-tauri && cargo test`（覆盖原子写入、Unicode 往返、备份回退、模式轮转）。
 - 浏览器预览（`pnpm dev`）下 Tauri 能力不可用，复制会退回 `navigator.clipboard`，托盘/快捷键无效。

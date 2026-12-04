@@ -12,6 +12,21 @@ export interface ShortcutSettings {
   peek: string
 }
 
+/**
+ * 自动化隐私策略。三项都只在「普通」模式下生效：
+ * 盲打/伪装本身不显示原文，没有继续收拢的必要。
+ */
+export interface PrivacySettings {
+  /** 无操作 N 分钟后自动切到盲打 */
+  idleEnabled: boolean
+  idleMinutes: number
+  /** 窗口失焦立刻切到盲打 */
+  blurToBlind: boolean
+  /** 复制原文后延时清除剪贴板 */
+  clipboardClearEnabled: boolean
+  clipboardClearSeconds: number
+}
+
 /** 后端 note.json 的结构 */
 export interface NoteSnapshot {
   version: number
@@ -25,6 +40,14 @@ const DEFAULT_SHORTCUTS: ShortcutSettings = {
   peek: 'Alt+Shift+P',
 }
 
+const DEFAULT_PRIVACY: PrivacySettings = {
+  idleEnabled: true,
+  idleMinutes: 5,
+  blurToBlind: true,
+  clipboardClearEnabled: true,
+  clipboardClearSeconds: 30,
+}
+
 const KEY = {
   mode: 'blanknote:mode',
   text: 'blanknote:text',
@@ -32,6 +55,7 @@ const KEY = {
   offset: 'blanknote:offset',
   theme: 'blanknote:theme',
   shortcuts: 'blanknote:shortcuts',
+  privacy: 'blanknote:privacy',
 } as const
 
 function read<T>(key: string, fallback: T): T {
@@ -55,6 +79,29 @@ function normalizeMode(raw: unknown): Mode {
   return raw === 'blind' || raw === 'mimic' ? raw : 'plain'
 }
 
+/** 数字配置容错：NaN / 越界 / 小数都收敛回合法区间，避免 localStorage 里手改出坏值 */
+export function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const numeric = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(numeric)) return fallback
+  return Math.min(max, Math.max(min, Math.round(numeric)))
+}
+
+function normalizePrivacy(raw: Partial<PrivacySettings> | null | undefined): PrivacySettings {
+  const value = { ...DEFAULT_PRIVACY, ...(raw ?? {}) }
+  return {
+    idleEnabled: value.idleEnabled !== false,
+    idleMinutes: clampNumber(value.idleMinutes, 1, 120, DEFAULT_PRIVACY.idleMinutes),
+    blurToBlind: value.blurToBlind !== false,
+    clipboardClearEnabled: value.clipboardClearEnabled !== false,
+    clipboardClearSeconds: clampNumber(
+      value.clipboardClearSeconds,
+      5,
+      600,
+      DEFAULT_PRIVACY.clipboardClearSeconds,
+    ),
+  }
+}
+
 // 单例状态：所有组件共享同一份真实文本
 const mode = ref<Mode>(normalizeMode(read<unknown>(KEY.mode, 'plain')))
 const realText = ref<string>(read<string>(KEY.text, ''))
@@ -69,6 +116,11 @@ const shortcuts = ref<ShortcutSettings>({
   ...DEFAULT_SHORTCUTS,
   ...read<Partial<ShortcutSettings>>(KEY.shortcuts, {}),
 })
+const privacy = ref<PrivacySettings>(
+  normalizePrivacy(read<Partial<PrivacySettings> | null>(KEY.privacy, null)),
+)
+/** 环境提示（自动隐蔽、剪贴板自清等），由 App.vue 转成底部 toast */
+const notice = ref('')
 const focusToken = ref(0)
 /** 是否正在展示原文覆盖层（按住快捷键期间 / 托盘定时查看期间） */
 const revealing = ref(false)
@@ -121,6 +173,17 @@ watch(theme, (value) => {
   document.documentElement.classList.toggle('dark', value === 'dark')
 })
 watch(shortcuts, (value) => write(KEY.shortcuts, value), { deep: true })
+watch(privacy, (value) => write(KEY.privacy, value), { deep: true })
+
+/** 复制原文后延迟多久清剪贴板；0 = 关闭（后端据此跳过定时线程） */
+const clipboardClearDelay = computed(() =>
+  privacy.value.clipboardClearEnabled ? privacy.value.clipboardClearSeconds : 0,
+)
+
+/** 推一条环境提示给 App.vue 的 toast */
+function announce(message: string): void {
+  notice.value = message
+}
 
 /** 立即落盘：窗口失焦、页面隐藏、退出前调用，避免丢最后一个输入窗口 */
 async function saveNow(): Promise<void> {
@@ -237,6 +300,9 @@ export function useNote() {
     templateOffset,
     theme,
     shortcuts,
+    privacy,
+    clipboardClearDelay,
+    notice,
     focusToken,
     revealing,
     revealHold,
@@ -253,6 +319,7 @@ export function useNote() {
     safeMode,
     startReveal,
     endReveal,
+    announce,
     resetTemplate: () => {
       mimicTemplate.value = DEFAULT_MIMIC_TEMPLATE
       templateOffset.value = 0

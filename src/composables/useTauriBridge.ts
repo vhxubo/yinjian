@@ -9,6 +9,7 @@ const EVENT_FOCUS = 'blanknote://focus-requested'
 const EVENT_SAFE = 'blanknote://safe-mode'
 const EVENT_REVEAL = 'blanknote://reveal-start'
 const EVENT_REVEAL_END = 'blanknote://reveal-end'
+const EVENT_CLIP_CLEARED = 'blanknote://clipboard-cleared'
 
 /** 监听托盘菜单 / 全局快捷键从 Rust 端发来的事件 */
 export function useTauriBridge(): void {
@@ -60,6 +61,12 @@ export function useTauriBridge(): void {
     unlisteners.push(
       await listen(EVENT_REVEAL_END, () => {
         note.endReveal()
+      }),
+    )
+    // 剪贴板定时清除由后端完成，这里只负责给一句可见反馈
+    unlisteners.push(
+      await listen(EVENT_CLIP_CLEARED, () => {
+        note.announce('剪贴板已自动清除')
       }),
     )
 

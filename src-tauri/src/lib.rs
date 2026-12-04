@@ -23,6 +23,7 @@ const EVENT_FOCUS: &str = "blanknote://focus-requested";
 const EVENT_SAFE: &str = "blanknote://safe-mode";
 const EVENT_REVEAL: &str = "blanknote://reveal-start";
 const EVENT_REVEAL_END: &str = "blanknote://reveal-end";
+const EVENT_CLIP_CLEARED: &str = "blanknote://clipboard-cleared";
 
 /// 按住查看的安全上限：松开事件万一丢失（切窗口/被别的钩子吞掉），最多亮这么久
 const MAX_HOLD_SECONDS: u64 = 30;
@@ -125,6 +126,8 @@ struct AppState {
     reveal_seq: AtomicU64,
     /// 开始查看前窗口本来就是隐藏的 → 松开后要重新隐藏
     reveal_restore_hidden: AtomicBool,
+    /// 每次复制原文自增；旧的自动清除线程发现令牌变了就不再动手
+    clipboard_seq: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -430,6 +433,10 @@ fn safe_mode(app: &AppHandle) {
     }
     // 一键安全也要把当前文本落盘，避免隐藏窗口后进程被强杀丢内容
     let _ = flush_note(app);
+    // 已经整体清空了，作废还在排队的自动清除任务
+    app.state::<AppState>()
+        .clipboard_seq
+        .fetch_add(1, Ordering::SeqCst);
     let _ = app.clipboard().clear();
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
@@ -623,16 +630,82 @@ fn end_reveal_command(app: AppHandle) {
     end_reveal(&app, "frontend");
 }
 
-/// 用 write_secret 写入，尽量避免原文进入剪贴板历史
+/// 用 write_secret 写入，尽量避免原文进入剪贴板历史。
+///
+/// `clear_after_seconds > 0` 时再挂一个定时清除：到点后先读回剪贴板，
+/// 只有内容仍然是这次写进去的原文才清空 —— 用户中途复制了别的文本、
+/// 图片或文件，都不会被误删。
 #[tauri::command]
-fn copy_to_clipboard(app: AppHandle, text: String) -> Result<(), String> {
+fn copy_to_clipboard(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+    clear_after_seconds: u64,
+) -> Result<(), String> {
     app.clipboard()
-        .write_secret(text)
-        .map_err(|error| error.to_string())
+        .write_secret(text.clone())
+        .map_err(|error| error.to_string())?;
+
+    // 每次复制都换一个令牌：连续复制时只有最后一次的清除任务有效
+    let seq = state.clipboard_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    if clear_after_seconds == 0 {
+        log_debug(&app, "clipboard: 已写入，未开启自动清除");
+        return Ok(());
+    }
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(clear_after_seconds));
+        clear_clipboard_if_unchanged(&handle, seq, &text);
+    });
+    log_debug(
+        &app,
+        &format!("clipboard: 已写入，{clear_after_seconds}s 后自动清除 seq={seq}"),
+    );
+    Ok(())
+}
+
+/// Windows 剪贴板会把 `\n` 存成 `\r\n`，比较前统一去掉 `\r` 再比
+fn same_clipboard_text(current: &str, written: &str) -> bool {
+    fn normalize(value: &str) -> String {
+        value.replace('\r', "")
+    }
+    normalize(current) == normalize(written)
+}
+
+/// 到点收尾：令牌过期、读不到内容、内容已被替换时都放弃清除，宁可不清也不误删
+fn clear_clipboard_if_unchanged(app: &AppHandle, seq: u64, written: &str) {
+    if app.state::<AppState>().clipboard_seq.load(Ordering::SeqCst) != seq {
+        log_debug(app, &format!("clipboard: seq={seq} 已过期，跳过清除"));
+        return;
+    }
+
+    let current = match app.clipboard().read_text() {
+        Ok(value) => value,
+        // 剪贴板里是图片/文件，或系统拒绝读取：无法确认是我们写的，直接放过
+        Err(error) => {
+            log_debug(app, &format!("clipboard: 读取失败，跳过清除 {error}"));
+            return;
+        }
+    };
+
+    if !same_clipboard_text(&current, written) {
+        log_debug(app, "clipboard: 内容已变化，跳过清除");
+        return;
+    }
+
+    match app.clipboard().clear() {
+        Ok(()) => {
+            log_debug(app, "clipboard: 已自动清除");
+            let _ = app.emit(EVENT_CLIP_CLEARED, ());
+        }
+        Err(error) => log_debug(app, &format!("clipboard: 清除失败 {error}")),
+    }
 }
 
 #[tauri::command]
-fn clear_clipboard(app: AppHandle) -> Result<(), String> {
+fn clear_clipboard(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.clipboard_seq.fetch_add(1, Ordering::SeqCst);
     app.clipboard().clear().map_err(|error| error.to_string())
 }
 
@@ -841,6 +914,16 @@ mod tests {
         let loaded = read_note_at(&dir);
         assert_eq!(loaded.text, "");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clipboard_text_compare_ignores_crlf() {
+        // Windows 读回来的换行是 \r\n，写入时是 \n，不能因此判定“内容变了”
+        assert!(same_clipboard_text("第一行\r\n第二行", "第一行\n第二行"));
+        assert!(same_clipboard_text("abc", "abc"));
+        // 用户后来复制了别的内容 → 不清除
+        assert!(!same_clipboard_text("别的文本", "第一行\n第二行"));
+        assert!(!same_clipboard_text("abc", "abcd"));
     }
 
     #[test]
