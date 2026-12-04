@@ -40,7 +40,9 @@ function hideToTray(): void {
     <template v-else>
       <span
         class="h-1.5 w-1.5 shrink-0 rounded-full"
-        :class="mode === 'mimic' ? 'bg-violet-500' : 'bg-blue-500'"
+        :class="
+          mode === 'mimic' ? 'bg-violet-500' : mode === 'blind' ? 'bg-blue-500' : 'bg-emerald-500'
+        "
         aria-hidden="true"
       />
       <span
@@ -51,10 +53,13 @@ function hideToTray(): void {
       </span>
       <template v-if="charCount > 0">
         <span
-          class="mx-0.5 hidden h-3 w-px shrink-0 bg-slate-300 min-[400px]:block dark:bg-white/20"
+          class="mx-0.5 hidden h-3 w-px shrink-0 bg-slate-300 min-[460px]:block dark:bg-white/20"
           aria-hidden="true"
         />
-        <span data-tauri-drag-region class="shrink-0 text-[10px] tabular-nums text-slate-400 dark:text-slate-500">
+        <span
+          data-tauri-drag-region
+          class="hidden shrink-0 text-[10px] tabular-nums text-slate-400 min-[460px]:inline dark:text-slate-500"
+        >
           {{ charCount }} 字
         </span>
       </template>

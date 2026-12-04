@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    path::PathBuf,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
@@ -28,6 +29,66 @@ const MAX_HOLD_SECONDS: u64 = 30;
 /// 托盘菜单没有“按住”语义，固定展示这么久后自动隐藏
 const TIMED_REVEAL_SECONDS: u64 = 5;
 
+/// 笔记正文落盘文件名（配置目录下）；备份文件保存上一版，主文件损坏时兜底
+const NOTE_FILE: &str = "note.json";
+const NOTE_BACKUP: &str = "note.bak.json";
+const NOTE_VERSION: u32 = 1;
+/// 后台落盘间隔：崩溃时最多丢失这个时间窗内的输入
+const NOTE_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
+/// 退出流程开始后，后台落盘线程不再访问 AppState
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// 输入模式：普通（文字可见）/ 盲打（全透明）/ 伪装（显示等长替代文案）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum NoteMode {
+    #[default]
+    Plain,
+    Blind,
+    Mimic,
+}
+
+impl NoteMode {
+    fn from_str(raw: &str) -> Self {
+        match raw {
+            "blind" => Self::Blind,
+            "mimic" => Self::Mimic,
+            _ => Self::Plain,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Blind => "blind",
+            Self::Mimic => "mimic",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Plain => Self::Blind,
+            Self::Blind => Self::Mimic,
+            Self::Mimic => Self::Plain,
+        }
+    }
+}
+
+/// 磁盘上的笔记快照；`default` 让缺字段的旧文件仍可读
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct NoteSnapshot {
+    version: u32,
+    text: String,
+    updated_at: u64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// `default` 让旧版 shortcuts.json 缺少字段时仍能加载
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -50,9 +111,14 @@ impl Default for ShortcutSettings {
 
 #[derive(Default)]
 struct AppState {
-    mimic: Mutex<bool>,
+    /// 当前输入模式，托盘「切换模式」据此轮转
+    mode: Mutex<NoteMode>,
     has_text: Mutex<bool>,
     shortcuts: Mutex<ShortcutSettings>,
+    /// 前端推来的最新草稿（内存），由后台线程原子写入磁盘
+    note_text: Mutex<String>,
+    /// 草稿与磁盘不一致时置位，落盘成功后清除
+    note_dirty: AtomicBool,
     /// 是否正处在“查看原文”状态（按住期间 / 托盘定时查看期间）
     reveal_active: AtomicBool,
     /// 每次开始/结束查看都自增，过期的兜底线程不会再动窗口
@@ -98,11 +164,103 @@ fn save_shortcuts(app: &AppHandle, settings: &ShortcutSettings) -> Result<(), St
     fs::write(path, raw).map_err(|error| error.to_string())
 }
 
+fn note_file(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join(NOTE_FILE))
+        .map_err(|error| error.to_string())
+}
+
+/// 原子落盘：先写临时文件并刷到磁盘，再替换正式文件。
+/// 进程被强杀时磁盘上只会是「旧版」或「新版」完整文件，不会出现半截 JSON。
+fn write_note_at(dir: &Path, text: &str) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+
+    let snapshot = NoteSnapshot {
+        version: NOTE_VERSION,
+        text: text.to_string(),
+        updated_at: now_ms(),
+    };
+    let raw = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?;
+    let tmp = dir.join(format!("{NOTE_FILE}.tmp"));
+    {
+        let mut file = fs::File::create(&tmp).map_err(|error| error.to_string())?;
+        file.write_all(&raw).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+    }
+
+    // 覆盖前留一份上一版：主文件万一解析失败还能兜底恢复
+    let path = dir.join(NOTE_FILE);
+    if path.exists() {
+        let _ = fs::copy(&path, dir.join(NOTE_BACKUP));
+    }
+
+    fs::rename(&tmp, &path).map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        error.to_string()
+    })
+}
+
+/// 读取顺序：正式文件 → 备份文件 → 空快照
+fn read_note_at(dir: &Path) -> NoteSnapshot {
+    for name in [NOTE_FILE, NOTE_BACKUP] {
+        let Ok(raw) = fs::read_to_string(dir.join(name)) else {
+            continue;
+        };
+        if let Ok(snapshot) = serde_json::from_str::<NoteSnapshot>(&raw) {
+            return snapshot;
+        }
+    }
+    NoteSnapshot::default()
+}
+
+fn write_note_file(app: &AppHandle, text: &str) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    write_note_at(&dir, text)
+}
+
+fn read_note_file(app: &AppHandle) -> NoteSnapshot {
+    match app.path().app_data_dir() {
+        Ok(dir) => read_note_at(&dir),
+        Err(error) => {
+            log_debug(app, &format!("note: 无法定位数据目录 {error}"));
+            NoteSnapshot::default()
+        }
+    }
+}
+
+/// 把内存里的草稿写入磁盘；没有改动时直接跳过
+fn flush_note(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if !state.note_dirty.swap(false, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let text = state
+        .note_text
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    match write_note_file(app, &text) {
+        Ok(()) => {
+            log_debug(app, &format!("note: saved {} chars", text.chars().count()));
+            Ok(())
+        }
+        Err(error) => {
+            // 写失败保留脏标记，下个周期重试
+            state.note_dirty.store(true, Ordering::SeqCst);
+            log_debug(app, &format!("note: save failed {error}"));
+            Err(error)
+        }
+    }
+}
+
 /// 仅调试构建：把快捷键注册/触发结果追加到配置目录的 debug.log，方便定位“按了没反应”
 fn log_debug(app: &AppHandle, message: &str) {
     #[cfg(debug_assertions)]
     {
-        use std::io::Write;
         if let Ok(dir) = app.path().app_config_dir() {
             let _ = fs::create_dir_all(&dir);
             if let Ok(mut file) = fs::OpenOptions::new()
@@ -267,9 +425,11 @@ fn toggle_window(app: &AppHandle) {
 
 fn safe_mode(app: &AppHandle) {
     let _ = take_reveal(app);
-    if let Ok(mut mimic) = app.state::<AppState>().mimic.lock() {
-        *mimic = false;
+    if let Ok(mut mode) = app.state::<AppState>().mode.lock() {
+        *mode = NoteMode::Blind;
     }
+    // 一键安全也要把当前文本落盘，避免隐藏窗口后进程被强杀丢内容
+    let _ = flush_note(app);
     let _ = app.clipboard().clear();
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
@@ -331,8 +491,8 @@ fn bind_shortcuts(app: &AppHandle, settings: &ShortcutSettings) -> Result<(), St
 
 #[tauri::command]
 fn sync_state(state: State<'_, AppState>, note_mode: String, has_text: bool) -> Result<(), String> {
-    let mut mimic = state.mimic.lock().map_err(|error| error.to_string())?;
-    *mimic = note_mode == "mimic";
+    let mut mode = state.mode.lock().map_err(|error| error.to_string())?;
+    *mode = NoteMode::from_str(&note_mode);
     let mut text_flag = state.has_text.lock().map_err(|error| error.to_string())?;
     *text_flag = has_text;
     Ok(())
@@ -340,9 +500,48 @@ fn sync_state(state: State<'_, AppState>, note_mode: String, has_text: bool) -> 
 
 #[tauri::command]
 fn set_mode(state: State<'_, AppState>, note_mode: String) -> Result<(), String> {
-    let mut mimic = state.mimic.lock().map_err(|error| error.to_string())?;
-    *mimic = note_mode == "mimic";
+    let mut mode = state.mode.lock().map_err(|error| error.to_string())?;
+    *mode = NoteMode::from_str(&note_mode);
     Ok(())
+}
+
+/// 启动时读回上次的正文（含备份兜底）
+#[tauri::command]
+fn load_note(app: AppHandle) -> Result<NoteSnapshot, String> {
+    let snapshot = read_note_file(&app);
+    log_debug(
+        &app,
+        &format!("note: load {} chars", snapshot.text.chars().count()),
+    );
+    Ok(snapshot)
+}
+
+/// 笔记文件路径，设置面板里展示，方便用户手动备份/找回
+#[tauri::command]
+fn note_path(app: AppHandle) -> Result<String, String> {
+    Ok(note_file(&app)?.display().to_string())
+}
+
+/// 每次输入只推草稿到内存（很轻），真正落盘交给后台线程
+#[tauri::command]
+fn note_draft(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    let mut current = state.note_text.lock().map_err(|error| error.to_string())?;
+    if *current != text {
+        *current = text;
+        state.note_dirty.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// 立即保存：窗口失焦、页面隐藏、切后台等关键时刻调用
+#[tauri::command]
+fn save_note(app: AppHandle, state: State<'_, AppState>, text: String) -> Result<(), String> {
+    {
+        let mut current = state.note_text.lock().map_err(|error| error.to_string())?;
+        *current = text;
+    }
+    state.note_dirty.store(true, Ordering::SeqCst);
+    flush_note(&app)
 }
 
 #[tauri::command]
@@ -438,7 +637,7 @@ fn clear_clipboard(app: AppHandle) -> Result<(), String> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState::default())
@@ -447,6 +646,10 @@ pub fn run() {
             set_mode,
             get_shortcuts,
             update_shortcuts,
+            load_note,
+            note_path,
+            note_draft,
+            save_note,
             show_window,
             hide_window,
             toggle_window_command,
@@ -484,8 +687,23 @@ pub fn run() {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
                         let _ = take_reveal(window.app_handle());
+                        // 关窗前先落盘，隐藏窗口后 WebView 仍存活但别留悬念
+                        let _ = flush_note(window.app_handle());
                         let _ = window.hide();
                     }
+                });
+            }
+
+            // 后台落盘：前端只把草稿推内存，这里定时原子写文件。
+            // 进程被强杀时最多丢一个间隔内的输入；正常退出由 RunEvent::Exit 补一次。
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(NOTE_FLUSH_INTERVAL);
+                    if SHUTDOWN.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = flush_note(&handle);
                 });
             }
 
@@ -498,8 +716,13 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
-            let toggle_mode_item =
-                MenuItem::with_id(app, "toggle_mode", "切换盲打 / 伪装模式", true, None::<&str>)?;
+            let toggle_mode_item = MenuItem::with_id(
+                app,
+                "toggle_mode",
+                "切换模式（普通 / 盲打 / 伪装）",
+                true,
+                None::<&str>,
+            )?;
             let clear_item = MenuItem::with_id(app, "clear", "清空内容", true, None::<&str>)?;
             let safe_item = MenuItem::with_id(app, "safe", "一键安全", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出应用", true, None::<&str>)?;
@@ -530,14 +753,15 @@ pub fn run() {
                     "toggle_mode" => {
                         let state = app.state::<AppState>();
                         let next = {
-                            let mut mimic = match state.mimic.lock() {
+                            let mut mode = match state.mode.lock() {
                                 Ok(guard) => guard,
                                 Err(_) => return,
                             };
-                            *mimic = !*mimic;
-                            if *mimic { "mimic" } else { "blind" }
+                            let next = mode.next();
+                            *mode = next;
+                            next
                         };
-                        let _ = app.emit(EVENT_MODE, next);
+                        let _ = app.emit(EVENT_MODE, next.as_str());
                     }
                     "clear" => {
                         let state = app.state::<AppState>();
@@ -548,13 +772,85 @@ pub fn run() {
                         };
                     }
                     "safe" => safe_mode(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        // 退出前把最后一份草稿写下去，正常关闭不丢字
+                        let _ = flush_note(app);
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .build(app)?;
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running BlankNote");
+        .build(tauri::generate_context!())
+        .expect("error while building BlankNote");
+
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            // 正常退出：先停后台线程，再补一次全量保存
+            SHUTDOWN.store(true, Ordering::SeqCst);
+            let _ = flush_note(handle);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("blanknote-{name}-{}", now_ms()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn note_roundtrip_keeps_unicode_and_newlines() {
+        let dir = temp_dir("roundtrip");
+        let text = "第一行\n第二行\n\ttab 和 emoji 🚀";
+        write_note_at(&dir, text).expect("write");
+        let loaded = read_note_at(&dir);
+        assert_eq!(loaded.text, text);
+        assert_eq!(loaded.version, NOTE_VERSION);
+        assert!(!dir.join(format!("{NOTE_FILE}.tmp")).exists(), "临时文件应已替换");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn note_backup_restores_previous_version() {
+        let dir = temp_dir("backup");
+        write_note_at(&dir, "第一版").expect("write v1");
+        write_note_at(&dir, "第二版").expect("write v2");
+
+        // 备份文件里保留上一版
+        let backup: NoteSnapshot =
+            serde_json::from_str(&fs::read_to_string(dir.join(NOTE_BACKUP)).expect("read bak"))
+                .expect("parse bak");
+        assert_eq!(backup.text, "第一版");
+
+        // 主文件损坏（例如被外部程序写坏）时回退到备份
+        fs::write(dir.join(NOTE_FILE), "not json at all").expect("corrupt main");
+        assert_eq!(read_note_at(&dir).text, "第一版");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn note_missing_file_is_empty() {
+        let dir = temp_dir("missing");
+        let loaded = read_note_at(&dir);
+        assert_eq!(loaded.text, "");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn note_mode_cycles_and_parses() {
+        assert_eq!(NoteMode::from_str("plain"), NoteMode::Plain);
+        assert_eq!(NoteMode::from_str("blind"), NoteMode::Blind);
+        assert_eq!(NoteMode::from_str("mimic"), NoteMode::Mimic);
+        assert_eq!(NoteMode::from_str("unknown"), NoteMode::Plain);
+        assert_eq!(NoteMode::Plain.next(), NoteMode::Blind);
+        assert_eq!(NoteMode::Blind.next(), NoteMode::Mimic);
+        assert_eq!(NoteMode::Mimic.next(), NoteMode::Plain);
+    }
 }

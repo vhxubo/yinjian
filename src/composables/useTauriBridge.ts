@@ -17,6 +17,10 @@ export function useTauriBridge(): void {
 
   async function init(): Promise<void> {
     note.applyTheme()
+
+    // 先读回上次的正文，再同步状态给托盘，避免托盘菜单读到旧内容
+    await note.hydrateNote()
+
     if (!isTauri()) return
 
     await invoke('sync_state', {
@@ -26,7 +30,8 @@ export function useTauriBridge(): void {
 
     unlisteners.push(
       await listen<string>(EVENT_MODE, ({ payload }) => {
-        note.setMode(payload === 'mimic' ? 'mimic' : 'blind', false)
+        // 托盘三态轮转：plain / blind / mimic
+        note.setMode(payload === 'mimic' || payload === 'plain' ? payload : 'blind', false)
       }),
     )
     unlisteners.push(
@@ -79,6 +84,24 @@ export function useTauriBridge(): void {
     }
   }
 
+  // 关键时机立即落盘：失焦、切到后台、页面卸载（重载/崩溃前）
+  function flush(): void {
+    void note.saveNow()
+  }
+  function onVisibilityChange(): void {
+    if (document.visibilityState === 'hidden') flush()
+  }
+  window.addEventListener('blur', flush)
+  window.addEventListener('pagehide', flush)
+  window.addEventListener('beforeunload', flush)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+
   onMounted(init)
-  onUnmounted(() => unlisteners.forEach((fn) => fn()))
+  onUnmounted(() => {
+    unlisteners.forEach((fn) => fn())
+    window.removeEventListener('blur', flush)
+    window.removeEventListener('pagehide', flush)
+    window.removeEventListener('beforeunload', flush)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+  })
 }

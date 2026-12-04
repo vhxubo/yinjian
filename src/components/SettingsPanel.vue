@@ -5,11 +5,13 @@ import { useNote, type ShortcutSettings } from '../composables/useNote'
 import { MIMIC_PRESETS } from '../lib/mimic'
 
 const props = defineProps<{ open: boolean }>()
-const { mimicTemplate, templateOffset, shortcuts, setShortcuts, resetTemplate } = useNote()
+const { mimicTemplate, templateOffset, shortcuts, setShortcuts, resetTemplate, notePath, saveNow } =
+  useNote()
 
 const draft = ref<ShortcutSettings>({ ...shortcuts.value })
 const error = ref('')
 const saved = ref(false)
+const saveHint = ref('')
 
 watch(
   shortcuts,
@@ -27,6 +29,14 @@ function applyPreset(template: string): void {
 /** 试一下：让后端做一次定时查看，确认覆盖层能正常展示原文 */
 function tryReveal(): void {
   if (isTauri()) void invoke('reveal_now').catch(() => {})
+}
+
+/** 手动触发一次立即保存，给「已经写进去了」一个确定反馈 */
+async function saveNowManual(): Promise<void> {
+  saveHint.value = '保存中…'
+  await saveNow()
+  saveHint.value = '已保存'
+  setTimeout(() => (saveHint.value = ''), 1600)
 }
 
 async function saveShortcuts(): Promise<void> {
@@ -147,6 +157,30 @@ async function saveShortcuts(): Promise<void> {
             </button>
             <span v-if="error" class="text-[11px] text-red-500">{{ error }}</span>
             <span v-else-if="saved" class="text-[11px] text-green-600 dark:text-green-500">已生效</span>
+          </div>
+        </section>
+
+        <section class="space-y-2">
+          <h3 class="text-[11px] font-medium tracking-wide text-slate-400 dark:text-slate-500">存储</h3>
+          <p class="text-[11px] leading-5 text-slate-500 dark:text-slate-400">
+            输入后自动保存到本地文件，正常退出或异常关闭后，下次启动会自动恢复。
+          </p>
+          <div
+            class="break-all rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 font-mono text-[10px] leading-4 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"
+          >
+            {{ notePath || '读取中…' }}
+          </div>
+          <div class="flex items-center gap-3">
+            <button
+              type="button"
+              class="rounded-md border border-slate-200 px-2.5 py-1 text-[11px] text-slate-600 transition-colors hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-blue-500/60"
+              @click="saveNowManual"
+            >
+              立即保存
+            </button>
+            <span v-if="saveHint" class="text-[11px] text-slate-500 dark:text-slate-400">
+              {{ saveHint }}
+            </span>
           </div>
         </section>
       </div>

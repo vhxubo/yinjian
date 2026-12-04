@@ -4,6 +4,7 @@ import { useNote, type Mode } from '../composables/useNote'
 const { mode, setMode } = useNote()
 
 const options: Array<{ value: Mode; label: string }> = [
+  { value: 'plain', label: '普通' },
   { value: 'blind', label: '盲打' },
   { value: 'mimic', label: '伪装' },
 ]

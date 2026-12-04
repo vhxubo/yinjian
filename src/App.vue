@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import TitleBar from './components/TitleBar.vue'
+import PlainInput from './components/PlainInput.vue'
 import BlindInput from './components/BlindInput.vue'
 import MimicInput from './components/MimicInput.vue'
 import RevealOverlay from './components/RevealOverlay.vue'
@@ -9,7 +10,7 @@ import { useNote } from './composables/useNote'
 import { useTauriBridge } from './composables/useTauriBridge'
 import { copyRealText } from './lib/clipboard'
 
-const { mode, realText, clearText } = useNote()
+const { mode, realText, clearText, restored } = useNote()
 useTauriBridge()
 
 const settingsOpen = ref(false)
@@ -51,6 +52,11 @@ function onDocumentCopy(event: ClipboardEvent): void {
   void copyRealText(realText.value, event.clipboardData)
 }
 
+/** 磁盘恢复完成后给一句确认，让“上次的内容还在”可见 */
+watch(restored, (done) => {
+  if (done && realText.value.length > 0) notify('已恢复上次内容')
+})
+
 onMounted(() => {
   document.addEventListener('copy', onDocumentCopy)
   document.addEventListener('keydown', onKeydown)
@@ -65,7 +71,7 @@ onUnmounted(() => {
 <template>
   <div
     class="relative flex h-full flex-col overflow-hidden bg-slate-50 text-slate-800 dark:bg-slate-950 dark:text-slate-100"
-    :class="mode === 'mimic' ? 'mode-mimic' : 'mode-blind'"
+    :class="`mode-${mode}`"
   >
     <TitleBar
       :settings-mode="settingsOpen"
@@ -76,7 +82,8 @@ onUnmounted(() => {
     />
 
     <main class="relative min-h-0 flex-1">
-      <BlindInput v-if="mode === 'blind'" />
+      <PlainInput v-if="mode === 'plain'" />
+      <BlindInput v-else-if="mode === 'blind'" />
       <MimicInput v-else />
       <!-- 按住快捷键查看原文：覆盖在编辑区之上，松开立即消失 -->
       <RevealOverlay />
