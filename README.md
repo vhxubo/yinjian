@@ -65,11 +65,12 @@ pnpm tauri build
 │   │   ├── MimicInput.vue         # 模式三：透明输入层 + 伪装展示层
 │   │   ├── RevealOverlay.vue      # 按住快捷键时覆盖展示全部原文
 │   │   ├── ToggleSwitch.vue       # 设置面板用的轻量开关
-│   │   └── SettingsPanel.vue      # 伪装模板、偏移、快捷键、隐私策略、存储位置
+│   │   └── SettingsPanel.vue      # 伪装模板、偏移、快捷键、隐私策略、存储位置、更新
 │   ├── composables/
 │   │   ├── useNote.ts             # 单例状态：多笔记列表 / 当前 tab / 模式 / 主题 / 隐私策略 / 磁盘恢复与落盘
 │   │   ├── usePrivacyGuard.ts     # 空闲自动隐蔽 + 窗口失焦切盲打
-│   │   └── useTauriBridge.ts      # 托盘与快捷键事件监听、启动恢复、退出前保存
+│   │   ├── useTauriBridge.ts      # 托盘与快捷键事件监听、启动恢复、退出前保存
+│   │   └── useUpdater.ts          # 更新检查/下载/安装、24 小时自动检查与进度状态
 │   └── lib/
 │       ├── mimic.ts               # 按长度 + 字符宽度循环映射伪装文案
 │       └── clipboard.ts           # 原文复制：clipboardData → 后端 write_secret → 插件兜底
@@ -160,7 +161,7 @@ pnpm tauri build
 
 ### 权限声明（`src-tauri/capabilities/default.json`）
 - 核心：`core:default`、`core:window:allow-show/hide/close/minimize/toggle-maximize/start-dragging/set-focus/is-visible`、`core:app:allow-exit/app-hide/app-show`、`core:event:default`
-- 插件：`global-shortcut:allow-is-registered/register/unregister`、`clipboard-manager:allow-write-text/clear`
+- 插件：`global-shortcut:allow-is-registered/register/unregister`、`clipboard-manager:allow-write-text/clear`、`updater:default`、`process:default`
 
 ## 运行与打包
 
@@ -173,6 +174,35 @@ pnpm typecheck              # 仅类型检查
 ```
 
 > Windows 上生成 MSI 需安装 WiX Toolset 3/4；生成 NSIS 安装包需 NSIS。国内网络可将 `RUSTUP_DIST_SERVER` 设为 `https://mirrors.tuna.tsinghua.edu.cn/rustup` 后安装 Rust。
+
+## GitHub Actions 发布与在线更新
+
+| 工作流 | 触发 | 作用 |
+| --- | --- | --- |
+| `.github/workflows/ci.yml` | `main` 分支 push / PR / 手动 | 前端 `typecheck` + `build`，Rust `cargo test` |
+| `.github/workflows/release.yml` | `v*` tag push / 手动 | 多平台打包并发布到 GitHub Release，生成更新清单 `latest.json` |
+
+发布流程：
+
+1. 确认 `src-tauri/tauri.conf.json` 与 `package.json` 的版本一致，打 tag：`git tag v0.1.0 && git push origin v0.1.0`。
+2. 也可在 Actions 页手动运行 `Release`（`workflow_dispatch`）；此时 action 会按 `v__VERSION__` 自动创建 tag。
+3. 矩阵依次构建 Windows NSIS、Linux AppImage、macOS arm64/x64 `.app`，并把安装包、`.sig` 和 `latest.json` 上传到同一个 Release。
+4. 应用启动时静默检查一次（24 小时节流）；设置面板「更新」和托盘「检查更新」可手动触发。发现新版本后展示发行说明、下载进度，安装完成提示重启。
+
+签名密钥：
+
+- 公钥已写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，可公开。
+- 私钥**不能入库**，必须配置为仓库 Secret `TAURI_SIGNING_PRIVATE_KEY`；若生成时设置了密码，再加 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
+- 重新生成密钥：
+
+  ```bash
+  pnpm tauri signer generate --ci -w ~/.tauri/yinjian.key
+  gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/yinjian.key
+  ```
+
+- 私钥丢失后无法再给已发布用户推送更新，请妥善备份。
+
+> 更新检查读取 `https://github.com/vhxubo/yinjian/releases/latest/download/latest.json`。仓库必须可匿名读取 Release 资源；私有仓库需要改用公开镜像或带鉴权的更新代理。
 
 ## 说明
 

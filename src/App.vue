@@ -10,6 +10,7 @@ import SettingsPanel from './components/SettingsPanel.vue'
 import { useNote } from './composables/useNote'
 import { useTauriBridge } from './composables/useTauriBridge'
 import { usePrivacyGuard } from './composables/usePrivacyGuard'
+import { useUpdater } from './composables/useUpdater'
 import { copyRealText } from './lib/clipboard'
 
 const {
@@ -25,13 +26,20 @@ const {
   selectNote,
   cycleNote,
 } = useNote()
-useTauriBridge()
-// 空闲自动隐蔽 + 失焦切盲打
-usePrivacyGuard()
 
 const settingsOpen = ref(false)
 const toast = ref('')
 let toastTimer: ReturnType<typeof setTimeout> | undefined
+
+const { checkUpdate, checkOnStartup, available, updateVersion } = useUpdater()
+useTauriBridge({
+  onCheckUpdate: () => {
+    settingsOpen.value = true
+    void checkUpdate()
+  },
+})
+// 空闲自动隐蔽 + 失焦切盲打
+usePrivacyGuard()
 
 function notify(message: string): void {
   toast.value = message
@@ -100,6 +108,11 @@ function onDocumentCopy(event: ClipboardEvent): void {
   void copyRealText(realText.value, event.clipboardData)
 }
 
+/** 自动检查发现新版本时给一句轻提示，详情在设置面板 */
+watch(available, (found) => {
+  if (found) notify(`发现新版本 ${updateVersion.value}，可在设置中更新`)
+})
+
 /** 磁盘恢复完成后给一句确认，让“上次的内容还在”可见 */
 watch(restored, (done) => {
   if (done && realText.value.length > 0) notify('已恢复上次内容')
@@ -115,6 +128,7 @@ watch(notice, (message) => {
 onMounted(() => {
   document.addEventListener('copy', onDocumentCopy)
   document.addEventListener('keydown', onKeydown)
+  checkOnStartup()
 })
 onUnmounted(() => {
   document.removeEventListener('copy', onDocumentCopy)

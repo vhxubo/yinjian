@@ -13,3 +13,4 @@ src-tauri/gen/
 .arts/
 .security/
 .workbuddy/
+*.key

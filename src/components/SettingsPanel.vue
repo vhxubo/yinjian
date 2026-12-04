@@ -2,6 +2,7 @@
 import { ref, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { clampNumber, useNote, type ShortcutSettings } from '../composables/useNote'
+import { useUpdater } from '../composables/useUpdater'
 import { MIMIC_PRESETS } from '../lib/mimic'
 import ToggleSwitch from './ToggleSwitch.vue'
 
@@ -16,6 +17,24 @@ const {
   saveNow,
   privacy,
 } = useNote()
+
+const {
+  currentVersion,
+  checking,
+  installing,
+  available,
+  updateVersion,
+  updateNotes,
+  updateDate,
+  progress,
+  checkedAt,
+  error: updateError,
+  loadCurrentVersion,
+  checkUpdate,
+  installUpdate,
+  dismissUpdate,
+} = useUpdater()
+void loadCurrentVersion()
 
 const draft = ref<ShortcutSettings>({ ...shortcuts.value })
 const error = ref('')
@@ -234,6 +253,70 @@ async function saveShortcuts(): Promise<void> {
             />
             <span class="text-[11px] text-slate-500 dark:text-slate-400">秒后清除</span>
           </div>
+        </section>
+
+        <section class="space-y-2">
+          <h3 class="text-[11px] font-medium tracking-wide text-slate-400 dark:text-slate-500">更新</h3>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-[11px] text-slate-500 dark:text-slate-400">
+              当前版本 v{{ currentVersion || '—' }}
+            </span>
+            <button
+              type="button"
+              class="rounded-md border border-slate-200 px-2.5 py-1 text-[11px] text-slate-600 transition-colors hover:border-blue-400 hover:text-blue-600 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:border-blue-500/60"
+              :disabled="checking || installing"
+              @click="checkUpdate()"
+            >
+              {{ checking ? '检查中…' : '检查更新' }}
+            </button>
+            <span
+              v-if="checkedAt && !available && !checking"
+              class="text-[11px] text-slate-400 dark:text-slate-500"
+            >
+              已是最新版本
+            </span>
+          </div>
+
+          <div
+            v-if="available"
+            class="space-y-2 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-2 dark:border-blue-500/30 dark:bg-blue-500/10"
+          >
+            <p class="text-xs font-medium text-slate-700 dark:text-slate-200">
+              发现新版本 v{{ updateVersion }}
+              <span v-if="updateDate" class="font-normal text-slate-400 dark:text-slate-500">
+                · {{ updateDate.slice(0, 10) }}
+              </span>
+            </p>
+            <p
+              v-if="updateNotes"
+              class="max-h-24 overflow-y-auto whitespace-pre-wrap text-[11px] leading-4 text-slate-500 dark:text-slate-400"
+            >
+              {{ updateNotes }}
+            </p>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50"
+                :disabled="installing"
+                @click="installUpdate()"
+              >
+                下载并安装
+              </button>
+              <button
+                type="button"
+                class="rounded-md border border-slate-200 px-2.5 py-1 text-[11px] text-slate-600 transition-colors hover:border-blue-400 hover:text-blue-600 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:border-blue-500/60"
+                :disabled="installing"
+                @click="dismissUpdate"
+              >
+                稍后
+              </button>
+              <span v-if="installing" class="text-[11px] text-slate-500 dark:text-slate-400">
+                下载中 {{ progress }}%
+              </span>
+            </div>
+          </div>
+
+          <p v-if="updateError" class="text-[11px] text-red-500">{{ updateError }}</p>
         </section>
 
         <section class="space-y-2">

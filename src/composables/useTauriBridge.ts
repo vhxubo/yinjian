@@ -11,9 +11,10 @@ const EVENT_SAFE = 'yinjian://safe-mode'
 const EVENT_REVEAL = 'yinjian://reveal-start'
 const EVENT_REVEAL_END = 'yinjian://reveal-end'
 const EVENT_CLIP_CLEARED = 'yinjian://clipboard-cleared'
+const EVENT_CHECK_UPDATE = 'yinjian://check-update'
 
 /** 监听托盘菜单 / 全局快捷键从 Rust 端发来的事件 */
-export function useTauriBridge(): void {
+export function useTauriBridge(options?: { onCheckUpdate?: () => void }): void {
   const note = useNote()
   const unlisteners: Array<() => void> = []
 
@@ -54,6 +55,11 @@ export function useTauriBridge(): void {
     unlisteners.push(
       await listen(EVENT_SAFE, () => {
         void note.safeMode()
+      }),
+    )
+    unlisteners.push(
+      await listen(EVENT_CHECK_UPDATE, () => {
+        options?.onCheckUpdate?.()
       }),
     )
     // 按下快捷键 → 显示全部原文；松开 → 立刻隐藏

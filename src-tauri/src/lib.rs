@@ -25,6 +25,7 @@ const EVENT_SAFE: &str = "yinjian://safe-mode";
 const EVENT_REVEAL: &str = "yinjian://reveal-start";
 const EVENT_REVEAL_END: &str = "yinjian://reveal-end";
 const EVENT_CLIP_CLEARED: &str = "yinjian://clipboard-cleared";
+const EVENT_CHECK_UPDATE: &str = "yinjian://check-update";
 
 /// 按住查看的安全上限：松开事件万一丢失（切窗口/被别的钩子吞掉），最多亮这么久
 const MAX_HOLD_SECONDS: u64 = 30;
@@ -848,6 +849,8 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             sync_state,
@@ -935,6 +938,8 @@ pub fn run() {
             let clear_item =
                 MenuItem::with_id(app, "clear", "清空当前笔记", true, None::<&str>)?;
             let safe_item = MenuItem::with_id(app, "safe", "一键安全", true, None::<&str>)?;
+            let check_update_item =
+                MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出应用", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
@@ -945,6 +950,7 @@ pub fn run() {
                     &new_note_item,
                     &clear_item,
                     &safe_item,
+                    &check_update_item,
                     &quit_item,
                 ],
             )?;
@@ -996,6 +1002,11 @@ pub fn run() {
                         };
                     }
                     "safe" => safe_mode(app),
+                    "check_update" => {
+                        // 托盘里点检查更新时先把窗口亮出来，否则结果看不见
+                        reveal_window(app);
+                        let _ = app.emit(EVENT_CHECK_UPDATE, ());
+                    }
                     "quit" => {
                         // 退出前把最后一份草稿写下去，正常关闭不丢字
                         let _ = flush_notes(app);
